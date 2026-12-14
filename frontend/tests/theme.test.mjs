@@ -7,17 +7,36 @@ test('material changes preserve default and customized theme dimensions', () => 
   for (const scheme of ['light', 'dark']) {
     for (const customization of [undefined, {
       seed: { borderRadius: 11, fontSize: 16, sizeUnit: 5, sizeStep: 3, controlHeight: 40 },
-      component: { cardBorderRadius: 21, tableRowHeight: 52 },
+      component: { cardBorderRadius: 21, tableRowHeight: 52, layoutSiderBorderRadius: 7 },
     }]) {
       const normal = createTheme({ scheme, preset: 'default', customization }).tokens
       const soft = createTheme({ scheme, preset: 'soft', customization }).tokens
-      for (const name of Object.keys(normal).filter(name => /radius|font-size|line-height|size-unit|size-step|height/u.test(name)))
+      for (const name of Object.keys(normal).filter(name => /radius|font-size|line-height|size-unit|size-step|height/u.test(name))) {
+        if (!customization && name === 'layout-sider-border-radius') continue
         assert.equal(soft[name], normal[name], `${scheme}: ${name}`)
+      }
       assert.equal(soft['border-radius'], customization ? '11px' : '8px')
       assert.equal(soft['card-border-radius'], customization ? '21px' : '18px')
-      assert.equal(soft['layout-sider-border-radius'], '0px')
+      assert.equal(normal['layout-sider-border-radius'], customization ? '7px' : '0px')
+      assert.equal(soft['layout-sider-border-radius'], customization ? '7px' : '18px')
       assert.notEqual(soft['card-bg-image'], normal['card-bg-image'])
     }
+  }
+})
+
+test('legacy host root fallbacks cover new UI v0.15 component tokens', () => {
+  const css = readFileSync(new URL('../src/styles/index.css', import.meta.url), 'utf8')
+  for (const token of [
+    '--z-popover-shadow',
+    '--z-segmented-track-bg',
+    '--z-segmented-selected-bg',
+    '--z-segmented-selected-shadow',
+    '--z-button-shadow',
+    '--z-button-active-shadow',
+    '--z-input-edge-color',
+    '--z-table-row-height-lg',
+  ]) {
+    assert.match(css, new RegExp(`${token}\\s*:`, 'u'), `missing legacy fallback for ${token}`)
   }
 })
 

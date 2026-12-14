@@ -31,9 +31,20 @@ const canStart = computed(() => account.value && key.value && model.value && cla
 const lastError = computed(() => run.value?.task_error || [...(run.value?.attempts ?? [])].reverse().find(a => a.status === 'error')?.error)
 const enqueued = computed(() => run.value?.background && run.value.queued_at != null)
 const traceReport = computed(() => run.value?.report.method === 'modeltrace' ? run.value.report : null)
+const traceOpenSet = computed(() => traceReport.value?.analysis?.unknown_probability != null)
 const candidates = computed<[string, number][]>(() => {
   const report = run.value?.report
-  return report?.method === 'modeltrace' ? (report.analysis?.results.slice(0,5).map(r => [r.display_name,r.probability] as [string,number]) ?? []) : Object.entries(report?.matches ?? {}).sort((a,b) => b[1]-a[1])
+  if (report?.method === 'modeltrace') {
+    const analysis = report.analysis
+    if (!analysis) return []
+    const entries: [string, number][] = analysis.results.map(r => [r.display_name, r.probability])
+    if (typeof analysis.unknown_probability === 'number') {
+      entries.push(['__unknown_model__', analysis.unknown_probability])
+      return entries.sort((a, b) => b[1] - a[1]).slice(0, 5)
+    }
+    return entries.slice(0, 5)
+  }
+  return Object.entries(report?.matches ?? {}).sort((a, b) => b[1] - a[1])
 })
 const historyColumns: TableColumn<History>[] = [{key:'created_at',label:'检测时间',kind:'datetime',formatter:value=>formatTime(Number(value))},{key:'account_name',label:'账号',kind:'identity',size:'xl'},{key:'method',label:'检测方法',size:'lg',formatter:value=>methodText(value as Method | undefined)},{key:'request_model',label:'请求模型',kind:'mono',size:'lg'},{key:'tier',label:'检测档位',size:'lg',formatter:value=>tierText[String(value)]},{key:'result',label:'检测结果',kind:'custom',size:'xl'},{key:'actions',label:'操作',kind:'actions'}]
 const accountOptions = computed(() => bootstrap.value?.accounts.map(a => ({value:a.id,label:accountDisplayName(a)})) ?? [])
@@ -144,7 +155,7 @@ onScopeDispose(() => { disposed=true; ++viewVersion; clearTimeout(pollTimer); do
       <ZCard>
         <template #header><div class="flex items-center gap-2"><Fingerprint class="size-5 text-z-text-secondary" /><h2>如何理解结果</h2></div></template>
         <template #body>
-          <div class="explanation"><p>这里比较的是<span class="text-z-text font-emphasis">模型行为指纹</span>，不是智商分数，也不是模型身份认证</p><ul><li><Check class="size-4" /><span>锁定所选账号，由主服务使用其原有代理和凭据发送</span></li><li><Check class="size-4" /><span>错误、拒答和截断不算模型答错，失败后自动暂停</span></li><li><Check class="size-4" /><span>离开页面后仍在后台执行，服务重启后手动继续</span></li></ul><div class="baseline-meta"><span>检测引擎</span><strong>{{ methodText(method) }} {{ catalog?.engine_version ?? '—' }}</strong><span>基线版本</span><strong>{{ catalog?.version ?? '—' }}</strong></div><p v-if="method === 'modeltrace'" class="text-z-xs mb-0">概率只在候选库内比较，库外模型也会归到最接近的候选，不代表真实身份概率</p><p v-else class="text-z-xs mb-0">Meow 使用 GPT 行为基线，检测不会自动调整账号、路由或额度</p></div>
+          <div class="explanation"><p>这里比较的是<span class="text-z-text font-emphasis">模型行为指纹</span>，不是智商分数，也不是模型身份认证</p><ul><li><Check class="size-4" /><span>锁定所选账号，由主服务使用其原有代理和凭据发送</span></li><li><Check class="size-4" /><span>错误、拒答和截断不算模型答错，失败后自动暂停</span></li><li><Check class="size-4" /><span>离开页面后仍在后台执行，服务重启后手动继续</span></li></ul><div class="baseline-meta"><span>检测引擎</span><strong>{{ methodText(method) }} {{ catalog?.engine_version ?? '—' }}</strong><span>基线版本</span><strong>{{ catalog?.version ?? '—' }}</strong></div><p v-if="method === 'modeltrace'" class="text-z-xs mb-0">ModelTrace v6 在冻结候选库内执行开集归因，疑似库外模型或置信度不足时自动拒绝归因，不代表真实身份认证</p><p v-else class="text-z-xs mb-0">Meow 使用 GPT 行为基线，检测不会自动调整账号、路由或额度</p></div>
           <SourceUpdates v-if="bootstrap" :sources="bootstrap.sources" />
         </template>
       </ZCard>
@@ -165,8 +176,8 @@ onScopeDispose(() => { disposed=true; ++viewVersion; clearTimeout(pollTimer); do
         <p v-if="lastError" class="sample-error" role="status">最近一次异常：{{ lastError }}</p>
         <div class="flex flex-wrap justify-between items-center gap-3 mt-5 mb-4"><ZSegmented v-model="reportView" aria-label="报告视图" :options="[{value:'fingerprint',label:'指纹报告'},{value:'samples',label:'请求明细'}]" /><span class="muted text-z-xs">{{ formatTime(run.updated_at) }} 更新 · {{ run.key_name }}</span></div>
         <div v-if="reportView === 'fingerprint'" class="report-grid">
-          <div><p class="text-z-sm font-emphasis mt-0">{{ traceReport ? '前 5 候选 · 库内相对概率' : '候选相对匹配度' }} <span class="muted font-normal">（不是正确率）</span></p><p v-if="!candidates.length" class="muted">还没有有效样本</p><div v-for="[name,value] in candidates" :key="name" class="candidate"><div class="flex justify-between gap-3 text-z-sm"><span class="break-all">{{ name === 'other_known_external' ? '其他 / 未建模行为' : name }}</span><span class="font-mono">{{ (value*100).toFixed(1) }}%</span></div><div class="candidate-track"><div :style="{width:`${Math.max(0,Math.min(100,value*100))}%`}" /></div><p v-if="run.report.method !== 'modeltrace'" class="muted text-z-xs mt-1 mb-0">判定阈值 {{ ((run.report.thresholds[name] ?? 0)*100).toFixed(1) }}%</p></div><div v-if="traceReport?.analysis" class="baseline-meta"><template v-for="family in traceReport.analysis.family_probabilities" :key="family.family"><span>{{ family.display_name }} 家族</span><strong>{{ (family.probability*100).toFixed(1) }}%</strong></template></div></div>
-          <div class="report-note"><ShieldCheck class="size-5 mb-3 text-z-text-secondary" /><strong>{{ verdict(run.report,run.status) }}</strong><p v-if="run.report.reasons.length">{{ run.report.reasons.map(r=>reasonText[r] || r).join('，') }}</p><p v-if="traceReport">ModelTrace 在冻结的统一候选库内比较，库外模型也会被归到现有候选，结果不是模型身份认证</p><p v-else-if="!run.report.reasons.length">结果仅针对本次账号、请求模型与冻结的基线，建议同条件复测后再判断是否存在持续偏移</p><p>请求模型可能经过主项目的模型映射或中间件，报告反映这条实际链路的行为</p><p class="text-z-xs mb-1">{{ methodText(run.plan.method) }} · {{ run.plan.version }} · 冻结基线 SHA-256</p><code class="baseline-hash">{{ run.plan.hash }}</code></div>
+          <div><p class="text-z-sm font-emphasis mt-0">{{ traceReport ? (traceOpenSet ? '前 5 候选 · 开集归因概率' : '前 5 候选 · 库内相对概率') : '候选相对匹配度' }} <span class="muted font-normal">（不是正确率）</span></p><p v-if="!candidates.length" class="muted">还没有有效样本</p><div v-for="[name,value] in candidates" :key="name" class="candidate"><div class="flex justify-between gap-3 text-z-sm"><span class="break-all">{{ name === 'other_known_external' ? '其他 / 未建模行为' : name === '__unknown_model__' ? '未知 / 库外模型' : name }}</span><span class="font-mono">{{ (value*100).toFixed(1) }}%</span></div><div class="candidate-track"><div :style="{width:`${Math.max(0,Math.min(100,value*100))}%`}" /></div><p v-if="run.report.method !== 'modeltrace'" class="muted text-z-xs mt-1 mb-0">判定阈值 {{ ((run.report.thresholds[name] ?? 0)*100).toFixed(1) }}%</p></div><div v-if="traceReport?.analysis" class="baseline-meta"><template v-for="family in traceReport.analysis.family_probabilities" :key="family.family"><span>{{ family.display_name }} 家族</span><strong>{{ (family.probability*100).toFixed(1) }}%</strong></template><template v-if="traceReport.analysis.unknown_probability != null"><span>未知 / 库外来源</span><strong>{{ (traceReport.analysis.unknown_probability*100).toFixed(1) }}%</strong></template></div></div>
+          <div class="report-note"><ShieldCheck class="size-5 mb-3 text-z-text-secondary" /><strong>{{ verdict(run.report,run.status) }}</strong><p v-if="traceReport?.analysis?.reject_reason_zh && run.report.valid_samples >= run.report.planned_samples">{{ traceReport.analysis.reject_reason_zh }}</p><p v-else-if="run.report.reasons.length">{{ run.report.reasons.map(r=>reasonText[r] || r).join('，') }}</p><p v-if="traceReport">{{ traceReport.analysis?.decision != null ? 'ModelTrace v6 在冻结候选库内执行开集归因，未达显著优势阈值或疑似库外模型时拒绝归因；结果不是模型身份认证' : 'ModelTrace 在冻结的统一候选库内比较，库外模型也会被归到现有候选，结果不是模型身份认证' }}</p><p v-else-if="!run.report.reasons.length">结果仅针对本次账号、请求模型与冻结的基线，建议同条件复测后再判断是否存在持续偏移</p><p>请求模型可能经过主项目的模型映射或中间件，报告反映这条实际链路的行为</p><p class="text-z-xs mb-1">{{ methodText(run.plan.method) }} · {{ run.plan.version }} · 冻结基线 SHA-256</p><code class="baseline-hash">{{ run.plan.hash }}</code></div>
         </div>
         <AttemptTable v-else :attempts="run.attempts" />
       </template>

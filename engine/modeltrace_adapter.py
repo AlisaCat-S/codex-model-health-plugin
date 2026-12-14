@@ -37,7 +37,7 @@ def check_plan(plan):
     if len(jobs) != 3 or len({j["job_id"] for j in jobs}) != 3:
         raise AppError("invalid_modeltrace_plan")
     for job in jobs:
-        if not isinstance(job["expected_count"], int) or not 292 <= job["expected_count"] <= 332:
+        if not isinstance(job["expected_count"], int) or not 308 <= job["expected_count"] <= 342:
             raise AppError("invalid_modeltrace_plan")
         if not isinstance(job["prompt"], str) or not 1 <= len(job["prompt"].encode()) <= 4096:
             raise AppError("invalid_modeltrace_plan")
@@ -93,7 +93,16 @@ def score(plan, results):
     analysis = fingerprint.analyze_global_outputs(outputs, BANK) if outputs else None
     valid = analysis["used_outputs"] if analysis else 0
     complete = valid == len(jobs)
-    return {"method": "modeltrace", "verdict": "attributed" if complete else "insufficient",
+    if not complete:
+        verdict = "insufficient"
+        reasons = ["samples_incomplete" if valid else "no_valid_samples"]
+    elif analysis and analysis.get("decision", "accept") != "accept":
+        verdict = "insufficient"
+        reasons = [analysis.get("reject_reason") or "attribution_rejected"]
+    else:
+        verdict = "attributed"
+        reasons = []
+    return {"method": "modeltrace", "verdict": verdict,
             "valid_samples": valid, "planned_samples": len(jobs),
-            "reasons": [] if complete else ["samples_incomplete" if valid else "no_valid_samples"],
+            "reasons": reasons,
             "analysis": analysis}

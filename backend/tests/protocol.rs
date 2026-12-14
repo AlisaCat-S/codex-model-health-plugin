@@ -638,7 +638,7 @@ async fn run_account_name_prefers_trimmed_email_and_falls_back_to_name() {
 }
 
 const MEOW_SHA: &str = "dc608d5c097abf96575d5b34f49952ddbd27c281";
-const TRACE_SHA: &str = "6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2";
+const TRACE_SHA: &str = "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac";
 
 fn github_reply(host: &mut Host, status: u16, body: Value) {
     host.http
@@ -947,13 +947,28 @@ async fn modeltrace_uses_same_host_path_and_resumes_frozen_plan() {
         .await
         .unwrap();
     assert_eq!(saved["run"]["status"], "completed");
-    assert_eq!(saved["run"]["report"]["verdict"], "attributed");
+    assert_eq!(saved["run"]["report"]["verdict"], "insufficient");
+    assert_eq!(
+        saved["run"]["report"]["reasons"],
+        json!(["outside_library_or_incompatible"])
+    );
+    assert_eq!(saved["run"]["report"]["analysis"]["decision"], "reject");
+    assert_eq!(
+        saved["run"]["report"]["analysis"]["reject_reason"],
+        "outside_library_or_incompatible"
+    );
+    assert!(
+        saved["run"]["report"]["analysis"]["unknown_probability"]
+            .as_f64()
+            .unwrap()
+            > 0.9
+    );
     assert_eq!(
         saved["run"]["report"]["analysis"]["results"]
             .as_array()
             .unwrap()
             .len(),
-        18
+        22
     );
     let history = peer.api("api/runs", None, &mut host).await.unwrap();
     assert_eq!(history["runs"][0]["method"], "modeltrace");
@@ -1441,5 +1456,44 @@ async fn metadata_and_token_refresh_do_not_change_account_identity() {
         .unwrap();
     assert_eq!(result["run"]["account_identity"], run["account_identity"]);
     assert_eq!(result["run"]["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(host.executions.len(), 2);
+}
+
+#[tokio::test]
+async fn siwc_account_refresh_preserves_identity_and_subject_or_kind_change_rejects() {
+    let mut peer = Peer::new().await;
+    let mut host = Host {
+        account_patch: Some(json!({
+            "authentication_kind": "siwc",
+            "upstream_user_id": "siwc-subject-1",
+            "upstream_account_id": null,
+            "plan_type": null,
+        })),
+        ..Host::default()
+    };
+    let run = peer.start(&mut host).await;
+    peer.api("api/runs/step", Some(json!({"id":run["id"]})), &mut host)
+        .await
+        .unwrap();
+    host.revision_changed = true;
+    let refreshed = peer
+        .api("api/runs/step", Some(json!({"id":run["id"]})), &mut host)
+        .await
+        .unwrap();
+    assert_eq!(refreshed["run"]["credential_revision"], 2);
+    assert_eq!(host.executions.len(), 2);
+
+    for patch in [
+        json!({"authentication_kind":"siwc","upstream_user_id":"siwc-subject-2","upstream_account_id":null}),
+        json!({"authentication_kind":"oauth","upstream_user_id":"siwc-subject-1","upstream_account_id":null}),
+    ] {
+        host.account_patch = Some(patch);
+        let error = peer
+            .api("api/runs/step", Some(json!({"id":run["id"]})), &mut host)
+            .await
+            .unwrap_err();
+        assert_eq!(error.http_status, Some(400));
+        assert!(error.message.contains("身份已改变"));
+    }
     assert_eq!(host.executions.len(), 2);
 }

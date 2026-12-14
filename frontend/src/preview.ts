@@ -5,17 +5,23 @@ import { accountDisplayName } from './accountDisplay'
 const params = new URLSearchParams(location.search)
 const sources: UpstreamSource[] = [
   {method:'meow',label:'Meow',url:'https://github.com/chen-006/meow-llm-detector',bundled_commit:'dc608d5c097abf96575d5b34f49952ddbd27c281'},
-  {method:'modeltrace',label:'ModelTrace',url:'https://github.com/xqy2006/ModelTrace',bundled_commit:'6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2'},
+  {method:'modeltrace',label:'ModelTrace',url:'https://github.com/xqy2006/ModelTrace',bundled_commit:'09a0ae5009d943aa6cb5dd3c914b83b7e70826ac'},
 ]
 const catalog: MethodCatalog = {method:'meow',label:'Meow',engine_version:'4.5.4',id:'meow-gpt-other-cap98',version:'4.5.3-predictive.2',hash:'00846ce198b9366fadbabc0bb4b9c5f002ec84dc49a27cba3d8f9b33218fac3c',models:[{id:'gpt-6-astra'},{id:'gpt-5.6-sol'}],tiers:[{id:'low',count:36},{id:'medium',count:72},{id:'high',count:108}]}
-const trace: MethodCatalog = {method:'modeltrace',label:'ModelTrace',engine_version:'6cd4a8f',id:'modeltrace-unified',version:'6cd4a8f',hash:'f267d0513aa06981d024ec5394746fceddf44e4e8a75fa6bf8304255f4b32d6d',family_count:2,tiers:[{id:'fixed',count:3}],models:['gpt-5.4','gpt-5.5','gpt-5.6-luna','gpt-5.6-terra','gpt-5.6-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','claude-haiku-4-5-20251001','claude-sonnet-4-6','claude-sonnet-5','claude-sonnet-5-5','claude-opus-4-6','claude-opus-4-7','claude-opus-4-8','claude-opus-5','claude-opus-5-5','claude-haiku-5-5'].map(id=>({id}))}
+const trace: MethodCatalog = {method:'modeltrace',label:'ModelTrace',engine_version:'09a0ae5',id:'modeltrace-unified',version:'09a0ae5',hash:'77e3a4b469ffdd8de4a546cc790cf71b72caf6e3de777ccb82e2ce9d39b697f7',family_count:2,tiers:[{id:'fixed',count:3}],models:['gpt-5.4','gpt-5.5','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-astra','gpt-6.2-sol','claude-haiku-4-5-20251001','claude-sonnet-4-6','claude-sonnet-5','claude-opus-4-6','claude-opus-4-7','claude-opus-4-8','claude-opus-5','claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5'].map(id=>({id}))}
 const methods: Catalog = {methods:[catalog,trace]}
 const previewAccounts = [
   {id:'demo-a',name:'OPENAI账号',email:'primary@example.com',plan:'pro'},
   {id:'demo-b',name:'OPENAI账号',email:'backup@example.com',plan:'plus'},
   {id:'demo-c',name:'无邮箱账号',email:'   ',plan:'free'},
 ]
-function traceReport(valid: number): ModelTraceReport {return {method:'modeltrace',verdict:valid===3?'attributed':'insufficient',valid_samples:valid,planned_samples:3,reasons:valid===3?[]:['samples_incomplete'],analysis:valid?{prediction_name:'gpt-6-astra',family_prediction_name:'GPT',results:['gpt-6-astra','gpt-6-sol','gpt-5.6-sol','claude-opus-5','gpt-5.5'].map((model,i)=>({model,display_name:model,probability:[.84,.08,.03,.025,.025][i]!})),family_probabilities:[{family:'gpt',display_name:'GPT',probability:.975},{family:'claude',display_name:'Claude',probability:.025}]}:null}}
+function traceReport(valid: number, reject = false): ModelTraceReport {
+  if (!valid) return {method:'modeltrace',verdict:'insufficient',valid_samples:0,planned_samples:3,reasons:['no_valid_samples'],analysis:null}
+  if (reject) {
+    return {method:'modeltrace',verdict:'insufficient',valid_samples:valid,planned_samples:3,reasons:valid===3?['outside_library_or_incompatible']:['samples_incomplete'],analysis:{prediction_name:'gpt-6.2-sol',family_prediction_name:'GPT',decision:'reject',accepted_model:null,accepted_model_name:'拒绝归因（未达显著优势阈值）',reject_reason:'outside_library_or_incompatible',reject_reason_zh:'未知/库外来源概率过高（P(U) = 99.6%，Top-1 / U = 0.00× < 1.4×），疑似未收录型号或受强系统提示词干扰',unknown_probability:.996,known_total_probability:.004,results:['gpt-6.2-sol','gpt-6-astra','gpt-6-sol','claude-opus-5','gpt-5.5'].map((model,i)=>({model,display_name:model,probability:[.002,.0008,.0005,.0004,.0003][i]!})),family_probabilities:[{family:'gpt',display_name:'GPT',probability:.0035},{family:'claude',display_name:'Claude',probability:.0005}]}}
+  }
+  return {method:'modeltrace',verdict:valid===3?'attributed':'insufficient',valid_samples:valid,planned_samples:3,reasons:valid===3?[]:['samples_incomplete'],analysis:{prediction_name:'gpt-6-astra',family_prediction_name:'GPT',decision:'accept',accepted_model:'gpt-6-astra',accepted_model_name:'gpt-6-astra',reject_reason:null,reject_reason_zh:null,unknown_probability:.004,known_total_probability:.996,results:['gpt-6-astra','gpt-6-sol','gpt-5.6-sol','claude-opus-5','gpt-5.5'].map((model,i)=>({model,display_name:model,probability:[.84,.08,.03,.025,.021][i]!})),family_probabilities:[{family:'gpt',display_name:'GPT',probability:.971},{family:'claude',display_name:'Claude',probability:.025}]}}
+}
 function report(valid: number, total: number): Report { return {verdict:valid >= total*.6 ? 'match' : 'insufficient',model:valid>=total*.6 ? 'gpt-6-astra':null,valid_samples:valid,planned_samples:total,matches:{'gpt-6-astra':valid ? .987 : .333,'gpt-5.6-sol':valid ? .011 : .333,'other_known_external':valid ? .002 : .334},thresholds:{'gpt-6-astra':.92,'gpt-5.6-sol':.94,'other_known_external':.98},reasons:valid>=total*.6?[]:['samples_incomplete'],quality_status:valid>=total*.6?'sufficient':'insufficient_valid_samples'} }
 function example(id: string, total = 36): Run {return {id,created_at:Date.now()-3600000,updated_at:Date.now()-3500000,account_id:'demo-a',account_name:'主账号 A · 固定代理',key_name:'模型体检专用',status:'completed',inflight:null,plan:{engine_version:'4.5.4',id:catalog.id,version:catalog.version,hash:catalog.hash,tier:'low',claimed_model:'gpt-6-astra',request_model:'gpt-6-astra',jobs:Array.from({length:total},(_,i)=>({job_id:`probe-${i%6}:${Math.floor(i/6)}`})),retry_budget:Math.ceil(total/2)},attempts:Array.from({length:total},(_,i)=>({job_id:`probe-${i%6}:${Math.floor(i/6)}`,status:'ok',category:'cat',answer:'cat',request_id:`preview-request-${i+1}`})),report:report(total,total)}}
 function summary(r: Run): History {return {id:r.id,method:r.plan.method,created_at:r.created_at,account_name:r.account_name,account_id:r.account_id,key_name:r.key_name,request_model:r.plan.request_model,claimed_model:r.plan.claimed_model,tier:r.plan.tier,baseline_hash:r.plan.hash,status:r.status,attempts:r.attempts.length,planned:r.plan.jobs.length,report:r.report,background:r.background,queued_at:r.queued_at,task_error:r.task_error}}
@@ -38,7 +44,7 @@ export function installPreview() {
     r.attempts[i]={job_id:job.job_id,status:failed?'error':'ok',error:failed?'insufficient_numbers':null,answer:numeric?'147, 23, 311, 88, 204, 17, 265, 134…':'cat',answer_truncated:numeric,request_id:`preview-request-${i+1}`}
     r.inflight=null
     const valid=r.attempts.filter(a=>a.status==='ok').length
-    r.report=numeric?traceReport(valid):report(valid,r.plan.jobs.length); r.updated_at=Date.now()
+    r.report=numeric?traceReport(valid, params.get('scenario')==='reject'):report(valid,r.plan.jobs.length); r.updated_at=Date.now()
     if (r.queued_at != null) {
       r.status=failed?'paused':valid===r.plan.jobs.length?'completed':'ready'
       if (r.status!=='ready') r.queued_at=null

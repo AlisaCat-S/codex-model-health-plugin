@@ -142,7 +142,12 @@ try {
     for (const legacy of [false, true]) {
       const tokens = createTheme({scheme, preset:'soft', colorId:'graphite'}).tokens
       // v0.8 宿主没有这些新增 Token；其余字段仍走同一个 z 主题桥。
-      if (legacy) for (const name of ['card-bg-image', 'popover-shadow', 'layout-sider-bg-image', 'layout-sider-border-radius', 'menu-item-selected-bg-image', 'menu-item-selected-shadow']) delete tokens[name]
+      if (legacy) for (const name of [
+        'card-bg-image', 'popover-shadow', 'layout-sider-bg-image', 'layout-sider-border-radius',
+        'menu-item-selected-bg-image', 'menu-item-selected-shadow',
+        'segmented-track-bg', 'segmented-selected-bg', 'segmented-selected-shadow',
+        'button-shadow', 'button-active-shadow', 'input-edge-color', 'table-row-height-lg',
+      ]) delete tokens[name]
       await frame.locator('html').evaluate((root, {scheme, tokens}) => {
         for (const name of Array.from(root.style)) if (name.startsWith('--z-')) root.style.removeProperty(name)
         root.dataset.theme = scheme
@@ -151,7 +156,12 @@ try {
       const card = frame.locator('.setup-grid > :first-child')
       assert.equal(await card.evaluate(e=>getComputedStyle(e).backgroundImage === 'none'),legacy)
       assert.equal(await card.evaluate(e=>getComputedStyle(e).borderRadius),tokens['card-border-radius'])
-      assert.equal(await frame.getByRole('combobox',{name:'检测账号',exact:true}).evaluate(e=>getComputedStyle(e).borderRadius),tokens['border-radius'])
+      const selectControl = frame.locator('.z-select > div').first()
+      assert.equal(await selectControl.evaluate(e=>getComputedStyle(e).borderRadius),tokens['border-radius'])
+      const segmented = frame.getByRole('radiogroup',{name:'检测方法',exact:true})
+      assert.notEqual(await segmented.evaluate(e=>getComputedStyle(e).backgroundColor),'rgba(0, 0, 0, 0)',`${scheme}: segmented track bg`)
+      assert.equal(await segmented.evaluate(e=>getComputedStyle(e).getPropertyValue('--z-segmented-track-bg').trim()),tokens['segmented-track-bg'] || tokens['input-bg'])
+      assert.equal(await segmented.evaluate(e=>getComputedStyle(e).getPropertyValue('--z-segmented-selected-bg').trim()),tokens['segmented-selected-bg'] || tokens['color-bg-container'])
       await frame.getByRole('combobox',{name:'检测账号',exact:true}).click()
       const overlay = frame.locator('[data-z-overlay]')
       await overlay.waitFor()

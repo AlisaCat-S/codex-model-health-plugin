@@ -2,8 +2,17 @@
 @import '@codex-proxy/ui/tailwind.css';
 @import 'tailwindcss/utilities.css' layer(utilities) source('../');
 
-/* UI v0.8 宿主没有弹层专用 Token；新宿主的内联主题值优先。 */
-:root { --z-popover-shadow: var(--z-box-shadow); }
+/* 兼容 UI v0.8–v0.9 宿主缺失的新增组件 Token；新宿主的内联主题值优先级更高。 */
+:root {
+  --z-popover-shadow: var(--z-box-shadow);
+  --z-segmented-track-bg: var(--z-input-bg);
+  --z-segmented-selected-bg: var(--z-color-bg-container);
+  --z-segmented-selected-shadow: var(--z-box-shadow-tertiary);
+  --z-button-shadow: var(--z-box-shadow-tertiary);
+  --z-button-active-shadow: var(--z-box-shadow-tertiary);
+  --z-input-edge-color: transparent;
+  --z-table-row-height-lg: var(--z-table-row-height);
+}
 html, body, #app { height: auto; min-width: 0; }
 body { margin: 0; background: transparent; }
 #app { min-height: inherit; }

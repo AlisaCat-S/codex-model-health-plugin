@@ -25,13 +25,16 @@ async function selectFiltered(label, query, option) {
   await trigger.click()
   const controls = await trigger.getAttribute('aria-controls')
   const listbox = page.locator(`[id="${controls}"]`)
-  const search = page.getByRole('combobox',{name:'搜索选项',exact:true}).and(page.locator(`[aria-controls="${controls}"]`))
-  await search.fill('__no_match__')
+  await trigger.fill('__no_match__')
   await listbox.getByText('没有匹配项',{exact:true}).waitFor()
   assert.equal(await listbox.getByRole('option').count(),0)
-  await search.fill(query)
+  await trigger.fill(query)
   assert.equal(await listbox.getByRole('option').count(),1)
   await listbox.getByRole('option',{name:option,exact:true}).click()
+}
+async function comboboxLabel(label) {
+  const trigger = page.getByRole('combobox',{name:label,exact:true})
+  return trigger.evaluate(el => el.tagName === 'INPUT' ? (el.value || el.getAttribute('placeholder') || '').trim() : (el.textContent || '').trim())
 }
 async function configureTrace(account = 'primary@example.com') {
   await page.getByRole('radio',{name:'ModelTrace',exact:true}).click()
@@ -41,9 +44,9 @@ async function configureTrace(account = 'primary@example.com') {
   await page.getByRole('radio',{name:'Meow',exact:true}).click()
   await page.getByRole('radio',{name:'ModelTrace',exact:true}).focus()
   await page.keyboard.press('Space')
-  assert.equal((await page.getByRole('combobox',{name:'检测账号',exact:true}).textContent()).trim(),account)
-  assert.match(await page.getByRole('combobox',{name:'计量 Key',exact:true}).textContent(),/模型体检专用/)
-  assert.match(await page.getByRole('combobox',{name:'请求模型',exact:true}).textContent(),/gpt-6-astra/)
+  assert.equal(await comboboxLabel('检测账号'),account)
+  assert.match(await comboboxLabel('计量 Key'),/模型体检专用/)
+  assert.match(await comboboxLabel('请求模型'),/gpt-6-astra/)
   await page.getByText('3 个样本 · 最多 5 次请求（含重试）',{exact:false}).waitFor()
 }
 async function finishTrace() {
@@ -51,9 +54,10 @@ async function finishTrace() {
   await page.waitForFunction(()=>document.querySelector('progress')?.value===3)
   await page.getByRole('button',{name:'当前题完成后暂停',exact:true}).waitFor({state:'hidden'})
   await page.getByText('当前题目正在请求中；结束或暂停会保留本题的用量与结果。',{exact:true}).waitFor({state:'hidden'})
-  await page.getByText('前 5 候选 · 库内相对概率',{exact:false}).waitFor()
+  await page.getByText('前 5 候选 · 开集归因概率',{exact:false}).waitFor()
   assert.equal(await page.getByText('判定阈值',{exact:false}).count(),0)
   await page.getByText('Claude 家族',{exact:true}).waitFor()
+  await page.getByText('未知 / 库外来源',{exact:true}).waitFor()
 }
 async function assertNewAccountHistory(id, name) {
   const {runs} = await page.evaluate(async()=>JSON.parse(new TextDecoder().decode((await window.codexProxyPlugin.request({method:'GET',path:'api/runs'})).body)))
@@ -107,7 +111,7 @@ try {
   await page.getByText('当前题目正在请求中；结束或暂停会保留本题的用量与结果。',{exact:true}).waitFor({state:'hidden'})
   await shot('modeltrace-light-report')
   await page.getByRole('radio',{name:'Meow',exact:true}).click()
-  await page.getByText('前 5 候选 · 库内相对概率',{exact:false}).waitFor()
+  await page.getByText('前 5 候选 · 开集归因概率',{exact:false}).waitFor()
   assert.equal(await page.getByText('判定阈值',{exact:false}).count(),0,'changing new-task form must not change active report method')
   await page.getByRole('button',{name:'查看 主账号 A · 固定代理 的检测报告',exact:true}).last().click()
   await page.waitForFunction(()=>document.querySelector('progress')?.value===36)
@@ -130,6 +134,13 @@ try {
   await page.getByText('最近一次异常：insufficient_numbers',{exact:true}).waitFor()
   assert.equal(await page.locator('progress').getAttribute('value'),'0')
   await shot('modeltrace-short-answer')
+  await page.goto(`${base}?preview=1&scenario=reject`)
+  await configureTrace()
+  await finishTrace()
+  await page.locator('.progress-facts').getByText('未匹配（拒绝归因）',{exact:true}).waitFor()
+  await page.getByText('未知 / 库外模型',{exact:true}).waitFor()
+  await page.locator('.report-note').getByText('未知/库外来源概率过高',{exact:false}).waitFor()
+  await shot('modeltrace-reject')
   await page.setViewportSize({width:1440,height:1050})
   for (const [id, name] of [['demo-b','backup@example.com'],['demo-c','无邮箱账号']]) {
     await page.goto(`${base}?preview=1`)
