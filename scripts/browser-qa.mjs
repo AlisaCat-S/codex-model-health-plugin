@@ -49,6 +49,14 @@ async function configureTrace(account = 'primary@example.com') {
   assert.match(await comboboxLabel('请求模型'),/gpt-6-astra/)
   await page.getByText('3 个样本 · 最多 5 次请求（含重试）',{exact:false}).waitFor()
 }
+async function configureDubias(account = 'primary@example.com') {
+  await page.getByRole('radio',{name:'Dubias',exact:true}).click()
+  await select('检测账号',account)
+  await select('计量 Key','模型体检专用')
+  await select('请求模型','gpt-6-astra')
+  await page.getByText('三轮多语言数字选择 · 同时比较 16 个模型家族共 83 个候选',{exact:true}).waitFor()
+  await page.getByText('3 个样本 · 最多 5 次请求（含重试）',{exact:false}).waitFor()
+}
 async function finishTrace() {
   await page.getByRole('button',{name:'开始检测',exact:true}).click()
   await page.waitForFunction(()=>document.querySelector('progress')?.value===3)
@@ -141,6 +149,23 @@ try {
   await page.getByText('未知 / 库外模型',{exact:true}).waitFor()
   await page.locator('.report-note').getByText('未知/库外来源概率过高',{exact:false}).waitFor()
   await shot('modeltrace-reject')
+  await page.goto(`${base}?preview=1`)
+  await configureDubias()
+  await page.getByRole('button',{name:'开始检测',exact:true}).click()
+  await page.waitForFunction(()=>document.querySelector('progress')?.value===3)
+  await page.getByRole('button',{name:'当前题完成后暂停',exact:true}).waitFor({state:'hidden'})
+  await page.getByText('前 5 候选 · 闭集校准置信度',{exact:false}).waitFor()
+  await page.locator('.progress-facts').getByText('更接近 gpt-6-astra/6.1-sol',{exact:true}).waitFor()
+  assert.equal(await page.getByText('判定阈值',{exact:false}).count(),0)
+  await shot('dubias-light-report')
+  await page.goto(`${base}?preview=1&scenario=not-model`)
+  await configureDubias()
+  await page.getByRole('button',{name:'开始检测',exact:true}).click()
+  await page.waitForFunction(()=>document.querySelector('progress')?.value===3)
+  await page.getByRole('button',{name:'当前题完成后暂停',exact:true}).waitFor({state:'hidden'})
+  await page.locator('.progress-facts').getByText('不像语言模型回答',{exact:true}).waitFor()
+  await page.getByText('序列形态未通过语言模型回答检查，未产生排名',{exact:true}).waitFor()
+  await shot('dubias-not-model')
   await page.setViewportSize({width:1440,height:1050})
   for (const [id, name] of [['demo-b','backup@example.com'],['demo-c','无邮箱账号']]) {
     await page.goto(`${base}?preview=1`)

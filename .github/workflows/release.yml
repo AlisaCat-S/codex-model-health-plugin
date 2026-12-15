@@ -175,7 +175,7 @@ jobs:
 
           - 版本：${TAG#v}（语义版本 + 时间戳后缀，时间部分为 UTC）
           - 对应宿主：[Codex Proxy RS v3.65.0](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.65.0)，插件 RPC **v7**；清单兼容范围：\`${HOST_RANGE}\`。
-          - 升级：本版使用 v3.65.0 SDK、同源 CLI 和 UI v0.15.0 重新构建打包，兼容下限仍为 v3.37.2；同时将内置 ModelTrace 上游同步至 v6 开集归因算法（提交 \`09a0ae5\`，统一候选库扩展至 22 个模型并支持未知/库外模型自动拒绝归因；Meow 上游仍为 \`dc608d5\` 无新增提交）。UI v0.15.0 保留旧宿主新增组件 Token 回退并适配可筛选下拉输入；兼容 OpenAI SIWC 账号身份校验，显式绑定账号仍不参与队满换号，单题 120 秒预算不变。
+          - 升级：本版新增 **Dubias**（\`Ikaleio/dubias\` 提交 \`720dadf\`）作为第三个离线行为指纹检测方法（83 个模型 / 16 个家族，多语言数字序列挑战与闭集温度校准），并将内置 Python 引擎改为 \`--onedir\` + \`.tar.xz\` 打包以在 32 MiB 包限制内同时容纳三套检测引擎。同时保持 v3.65.0 SDK、同源 CLI 与 UI v0.15.0（兼容下限仍为 v3.37.2）、ModelTrace v6 开集归因（提交 \`09a0ae5\`）与 Meow（\`dc608d5\`）。
           - 适配差异与验证：[SDK 升级说明](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/sdk-upgrade-2026-12-14.md)。
           - 制品（Linux glibc 2.36+，如 Debian 12；不支持 Alpine/musl 与 Windows）：
             - \`local.model-health-${TAG#v}-x86_64-unknown-linux-gnu.tar.gz\`（AMD64/Intel 64）

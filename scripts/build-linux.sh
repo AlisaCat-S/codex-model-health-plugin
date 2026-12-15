@@ -13,7 +13,7 @@ docker buildx build --platform "$PLATFORM" -f engine/Dockerfile --output type=lo
 mkdir -p .build/cargo
 docker run --rm --platform "$PLATFORM" \
   -v "$ROOT:/work" -v "${LINUX_CARGO_CACHE:-$ROOT/.build/cargo}:/cache" \
-  -e CARGO_HOME=/cache -e MEOW_ENGINE_BINARY=/work/.build/engine/meow-engine \
+  -e CARGO_HOME=/cache -e MEOW_ENGINE_BINARY=/work/.build/engine/meow-engine.tar.xz \
   -e MODEL_HEALTH_TEST_PYTHON=/usr/bin/python3 \
   -e CARGO_TARGET_DIR=/work/.build/linux-target -w /work rust:1.99-slim-bookworm \
   sh -c 'apt-get update && apt-get install -y --no-install-recommends python3 python3-numpy python3-httpx && cargo test --locked --features bundled-engine --manifest-path backend/Cargo.toml && cargo build --locked --release --features bundled-engine --manifest-path backend/Cargo.toml'
@@ -24,4 +24,4 @@ pnpm --dir frontend build
   --target "$TARGET" --resource-map web=frontend/dist \
   --resource-map legal=. --resource-map engine-legal=.build/engine --output-dir "$ROOT/dist"
 VERSION="$(node -p "require('./plugin.json').version")"
-SMOKE_PLATFORM="$PLATFORM" python3 scripts/package-smoke.py "$ROOT/dist/local.model-health-$VERSION-$TARGET.tar.gz" --continuous --modeltrace --updates
+SMOKE_PLATFORM="$PLATFORM" python3 scripts/package-smoke.py "$ROOT/dist/local.model-health-$VERSION-$TARGET.tar.gz" --continuous --modeltrace --dubias --updates

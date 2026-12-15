@@ -48,7 +48,7 @@ fn release_versions_and_host_notes_match_the_migration_target() {
         .split('-')
         .next()
         .unwrap();
-    assert_eq!(base, "0.5.0");
+    assert_eq!(base, "0.6.0");
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(frontend["version"], base);
     assert_eq!(

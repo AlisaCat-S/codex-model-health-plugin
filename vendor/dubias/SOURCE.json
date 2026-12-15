@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/Ikaleio/dubias",
+  "commit": "720dadf3589b2db2ca4f3646f688915349631bfb",
+  "built_at": "2026-12-14T11:57:33.071Z",
+  "source_unified_bank_sha256": "81de787258dd4419511a5a81094d819f3fa573611e54c07c17fcf2f4d86a2847",
+  "files": {
+    "lmfpd/_analysis.py": "30245d5f65c450c6bd8c052336e25c6c192a06f3f391add1880451d699ab5771",
+    "lmfpd/_challenge.py": "345599b897144976387cef4b68e6fa1937021588e462bbaba0f581cc303e6c7e",
+    "lmfpd/_codec.py": "2c0479e89dd7ea125865c41983b6ca5df3be904705ff1159e2992bcfa913df0f",
+    "lmfpd/_features.py": "d478f31e9301872a869df7a85c55d1eb0d7349bae4c28f30d110b1f3ebd9d297",
+    "lmfpd/_ranker.py": "31066246f4b123ceff0d9db7a6f7ec193eea286407b3313da6b2fa3ce99a9486",
+    "lmfpd/_types.py": "4a594f6b428d7c89a57313d9e1dbff9650f0e89b2e8439b7ef2586747037b6ea",
+    "lmfpd/templates.json": "c1d3f60cef699c18ee074679a9e30404459dfdf2e6587b23010735fc10c42fac",
+    "data/shared_detector.bin": "37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7",
+    "LICENSE": "238afb57e498990742f84b9ce6167b4e256ac06104a9938ce953bc41c14bea51"
+  },
+  "derived_files": {
+    "data/bank_meta.json": "917cf5de55d4a0282533c3603d76ee3021abcf2e9ab6d4375f82f71375047dea"
+  }
+}

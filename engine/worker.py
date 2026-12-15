@@ -18,7 +18,13 @@ from gpt56_vnext.probability_model import score_counts
 from gpt56_vnext.predictive import UNKNOWN
 from gpt56_vnext.protocol import build_payload, parse_stream
 from gpt56_vnext.security import SecretGuard
+import dubias_adapter
 import modeltrace_adapter
+
+NUMERIC_ADAPTERS = {
+    "modeltrace": modeltrace_adapter,
+    "dubias": dubias_adapter,
+}
 
 BASELINES = ROOT / "vendor/meow/gpt56_vnext/baselines" / BUNDLED_BASELINES
 MANIFEST = json.loads((BASELINES / "manifest.json").read_text())
@@ -86,25 +92,26 @@ def excerpt(text, limit=256):
 def handle(data):
     op = data["op"]
     if op == "catalog":
-        return {"methods": [{"method": "meow", "label": "Meow", **catalog()}, modeltrace_adapter.catalog()]}
+        return {"methods": [{"method": "meow", "label": "Meow", **catalog()}, modeltrace_adapter.catalog(), dubias_adapter.catalog()]}
     method = (data if op == "prepare" else data["plan"]).get("method", "meow")
-    if method not in {"meow", "modeltrace"}:
+    if method not in {"meow", "modeltrace", "dubias"}:
         raise AppError("unknown_detection_method")
+    adapter = NUMERIC_ADAPTERS.get(method)
     if op == "prepare":
-        return modeltrace_adapter.prepare(data) if method == "modeltrace" else prepare(data)
+        return adapter.prepare(data) if adapter else prepare(data)
     plan = data["plan"]
-    if method == "modeltrace":
-        modeltrace_adapter.check_plan(plan)
+    if adapter:
+        adapter.check_plan(plan)
     else:
         check_plan(plan)
     if op == "score":
-        return modeltrace_adapter.score(plan, data["results"]) if method == "modeltrace" else score(plan, data["results"])
-    jobs = plan["jobs"] if method == "modeltrace" else build_single_jobs(PACKAGE, plan["tier"], plan["request_model"])
+        return adapter.score(plan, data["results"]) if adapter else score(plan, data["results"])
+    jobs = plan["jobs"] if adapter else build_single_jobs(PACKAGE, plan["tier"], plan["request_model"])
     job = next((j for j in jobs if j["job_id"] == data["job_id"]), None)
     if job is None:
         raise AppError("unknown_sample")
     if op == "payload":
-        if method == "modeltrace":
+        if adapter:
             # 原项目使用供应商默认采样参数，不套用 Meow 的短回答限制和 reasoning 配置。
             return {"model": plan["request_model"], "stream": True, "store": False,
                     "input": [{"role": "user", "content": job["prompt"]}]}
@@ -112,8 +119,8 @@ def handle(data):
     if op == "evaluate":
         try:
             parsed = parse_stream(data["sse"], "gpt", SecretGuard([]))
-            if method == "modeltrace":
-                return {**modeltrace_adapter.evaluate(parsed["answer"], job),
+            if adapter:
+                return {**adapter.evaluate(parsed["answer"], job),
                         "answer": excerpt(parsed["answer"]),
                         "answer_truncated": len(parsed["answer"].encode("utf-8")) > 256,
                         "response_id": excerpt(str(parsed["response_id"]), 128) if parsed["response_id"] else None,

@@ -11,6 +11,7 @@ pub enum Method {
     #[default]
     Meow,
     ModelTrace,
+    Dubias,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +76,7 @@ impl Run {
         ]
         .iter()
         .all(|key| plan[*key].as_str().is_some_and(|value| !value.is_empty()))
-            && matches!(method, "meow" | "modeltrace")
+            && matches!(method, "meow" | "modeltrace" | "dubias")
             && plan["retry_budget"].as_u64().is_some()
             && plan["jobs"].as_array().is_some_and(|jobs| {
                 !jobs.is_empty()
@@ -103,6 +104,19 @@ impl Run {
                     && (report["analysis"].is_null()
                         || (report["analysis"]["results"].is_array()
                             && report["analysis"]["family_probabilities"].is_array()))
+            } else if method == "dubias" {
+                report["method"] == "dubias"
+                    && matches!(
+                        report["verdict"].as_str(),
+                        Some("attributed" | "insufficient")
+                    )
+                    && report["family_probabilities"].is_array()
+                    && (report["analysis"].is_null()
+                        || (report["analysis"]["results"].is_array()
+                            && matches!(
+                                report["analysis"]["decision"].as_str(),
+                                Some("scored" | "partial" | "unscorable" | "not_model")
+                            )))
             } else {
                 report.get("method").is_none_or(|value| value == "meow")
                     && matches!(

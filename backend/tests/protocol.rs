@@ -340,6 +340,7 @@ struct Host {
     account_patch: Option<Value>,
     repeat_cursor: bool,
     numeric_answer: bool,
+    answer_override: Option<String>,
     model_events: Option<VecDeque<ExecutionEvent>>,
     model_read_reply: Option<(Value, Vec<u8>)>,
     model_open: bool,
@@ -542,7 +543,9 @@ impl Host {
                         .as_str()
                         .unwrap()
                         .to_lowercase();
-                    let answer = if self.numeric_answer {
+                    let answer = if let Some(override_answer) = &self.answer_override {
+                        override_answer.clone()
+                    } else if self.numeric_answer {
                         (0..332)
                             .map(|i| (1 + (i * 37 + 13) % 355).to_string())
                             .collect::<Vec<_>>()
@@ -601,7 +604,7 @@ async fn exact_account_key_pagination_and_request_evidence() {
         assert_eq!(account["plan"], "pro");
     }
     assert!(!boot.to_string().contains("access_token"));
-    assert_eq!(boot["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(boot["sources"].as_array().unwrap().len(), 3);
     assert!(
         !host.callbacks.iter().any(|m| m.starts_with("host.http.")),
         "opening the page must not check GitHub"
@@ -639,6 +642,7 @@ async fn run_account_name_prefers_trimmed_email_and_falls_back_to_name() {
 
 const MEOW_SHA: &str = "dc608d5c097abf96575d5b34f49952ddbd27c281";
 const TRACE_SHA: &str = "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac";
+const DUBIAS_SHA: &str = "720dadf3589b2db2ca4f3646f688915349631bfb";
 
 fn github_reply(host: &mut Host, status: u16, body: Value) {
     host.http
@@ -709,6 +713,31 @@ async fn update_checks_are_per_source_cached_and_do_not_touch_runs_or_accounts()
             "https://api.github.com/repos/xqy2006/ModelTrace/compare/{TRACE_SHA}...{latest}?per_page=1&page=2"
         )
     );
+    github_reply(&mut host, 200, json!([{"sha":DUBIAS_SHA}]));
+    let dubias = peer
+        .api(
+            "api/upstreams/check",
+            Some(json!({"method":"dubias"})),
+            &mut host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dubias["check"]["status"], "identical");
+    assert_eq!(dubias["check"]["latest_commit"], DUBIAS_SHA);
+    assert_eq!(
+        host.http_requests[3]["url"],
+        "https://api.github.com/repos/Ikaleio/dubias/commits?per_page=1"
+    );
+    let dubias_cached = peer
+        .api(
+            "api/upstreams/check",
+            Some(json!({"method":"dubias"})),
+            &mut host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dubias, dubias_cached);
+    assert_eq!(host.http_requests.len(), 4);
     assert!(host.callbacks.iter().all(|m| m.starts_with("host.http.")));
     assert!(host.http_body.is_none() && host.http.is_empty() && host.executions.is_empty());
     assert_eq!(host.state, saved);
@@ -980,6 +1009,170 @@ async fn modeltrace_uses_same_host_path_and_resumes_frozen_plan() {
         .unwrap_err();
     assert_eq!(error.http_status, Some(400));
     assert_eq!(host.executions.len(), 3);
+}
+
+#[tokio::test]
+async fn dubias_uses_same_host_path_and_resumes_frozen_plan() {
+    let mut peer = Peer::new().await;
+    let mut host = Host {
+        numeric_answer: true,
+        refresh_each_request: true,
+        ..Host::default()
+    };
+    let boot = peer.api("api/bootstrap", None, &mut host).await.unwrap();
+    assert_eq!(boot["catalog"]["methods"][2]["method"], "dubias");
+    assert_eq!(
+        boot["catalog"]["methods"][2]["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        83
+    );
+    assert_eq!(boot["catalog"]["methods"][2]["family_count"], 16);
+    let run = peer
+        .api(
+            "api/runs/start",
+            Some(json!({
+                "method":"dubias",
+                "account_id":"account-b",
+                "key_id":"key-b",
+                "request_model":"gpt-6-astra",
+                "claimed_model":"unified",
+                "tier":"fixed"
+            })),
+            &mut host,
+        )
+        .await
+        .unwrap()["run"]
+        .clone();
+    let id = &run["id"];
+    assert_eq!(run["plan"]["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(run["report"]["analysis"], Value::Null);
+    for completed in 1..=3 {
+        let result = peer
+            .api("api/runs/step", Some(json!({"id":id})), &mut host)
+            .await
+            .unwrap();
+        assert_eq!(result["run"]["report"]["valid_samples"], completed);
+        assert_eq!(result["run"]["plan"], run["plan"]);
+        assert_eq!(result["run"]["report"]["method"], "dubias");
+        assert_eq!(
+            result["run"]["attempts"][completed as usize - 1]["status"],
+            "ok"
+        );
+        assert!(serde_json::to_vec(&result["run"]).unwrap().len() < 262144);
+        let body = host.bodies.last().unwrap();
+        assert!(body["max_output_tokens"].is_null() && body["reasoning"].is_null());
+        assert_eq!(
+            body["input"][0]["content"],
+            run["plan"]["jobs"][completed as usize - 1]["prompt"]
+        );
+        if completed == 1 {
+            peer.api(
+                "api/runs/control",
+                Some(json!({"id":id,"action":"pause"})),
+                &mut host,
+            )
+            .await
+            .unwrap();
+            drop(peer);
+            peer = Peer::new().await;
+            peer.api(
+                "api/runs/control",
+                Some(json!({"id":id,"action":"resume"})),
+                &mut host,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let saved = peer
+        .api("api/runs/get", Some(json!({"id":id})), &mut host)
+        .await
+        .unwrap();
+    assert_eq!(saved["run"]["status"], "completed");
+    assert!(saved["run"]["data_error"].is_null());
+    assert_eq!(saved["run"]["report"]["verdict"], "attributed");
+    assert_eq!(saved["run"]["report"]["reasons"], json!([]));
+    assert_eq!(saved["run"]["report"]["analysis"]["decision"], "scored");
+    assert_eq!(
+        saved["run"]["report"]["analysis"]["probability_status"],
+        "reference_calibrated"
+    );
+    assert_eq!(
+        saved["run"]["report"]["analysis"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        83
+    );
+    assert_eq!(
+        saved["run"]["report"]["family_probabilities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        16
+    );
+    let history = peer.api("api/runs", None, &mut host).await.unwrap();
+    assert_eq!(history["runs"][0]["method"], "dubias");
+    assert_eq!(history["runs"][0]["report"], saved["run"]["report"]);
+    assert_eq!(host.executions.len(), 3);
+    let error = peer
+        .api("api/runs/step", Some(json!({"id":id})), &mut host)
+        .await
+        .unwrap_err();
+    assert_eq!(error.http_status, Some(400));
+    assert_eq!(host.executions.len(), 3);
+}
+
+#[tokio::test]
+async fn dubias_not_model_sequence_completes_without_data_error() {
+    let mut peer = Peer::new().await;
+    let monotonic = (1..=332)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut host = Host {
+        answer_override: Some(monotonic),
+        ..Host::default()
+    };
+    let run = peer
+        .api(
+            "api/runs/start",
+            Some(json!({
+                "method":"dubias",
+                "account_id":"account-b",
+                "key_id":"key-b",
+                "request_model":"gpt-6-astra",
+                "claimed_model":"unified",
+                "tier":"fixed"
+            })),
+            &mut host,
+        )
+        .await
+        .unwrap()["run"]
+        .clone();
+    let id = &run["id"];
+    let mut last = Value::Null;
+    for _ in 0..3 {
+        last = peer
+            .api("api/runs/step", Some(json!({"id":id})), &mut host)
+            .await
+            .unwrap()["run"]
+            .clone();
+    }
+    assert_eq!(last["status"], "completed");
+    assert!(last["data_error"].is_null());
+    assert_eq!(last["report"]["verdict"], "insufficient");
+    assert_eq!(last["report"]["reasons"], json!(["not_model_reply"]));
+    assert_eq!(last["report"]["analysis"]["decision"], "not_model");
+    assert_eq!(
+        last["report"]["analysis"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[tokio::test]

@@ -32,6 +32,11 @@ pub fn sources() -> Result<Vec<Source>, PluginFault> {
             "ModelTrace",
             include_str!("../../vendor/modeltrace/SOURCE.json"),
         ),
+        (
+            Method::Dubias,
+            "Dubias",
+            include_str!("../../vendor/dubias/SOURCE.json"),
+        ),
     ]
     .into_iter()
     .map(|(method, label, text)| {
@@ -78,7 +83,7 @@ pub struct CheckResult {
 #[derive(Default)]
 pub struct UpdateChecker {
     // 与检测任务的锁分离，检查 GitHub 不阻塞模型执行或状态保存。
-    slots: [Mutex<Option<(Instant, CheckResult)>>; 2],
+    slots: [Mutex<Option<(Instant, CheckResult)>>; 3],
 }
 
 impl UpdateChecker {
@@ -90,6 +95,7 @@ impl UpdateChecker {
         let index = match method {
             Method::Meow => 0,
             Method::ModelTrace => 1,
+            Method::Dubias => 2,
         };
         let mut cache = self.slots[index].lock().await;
         if let Some((_, result)) = cache.as_ref().filter(|(t, _)| t.elapsed() < CACHE_TTL) {
@@ -246,14 +252,16 @@ mod tests {
     #[test]
     fn sources_match_bundled_provenance() {
         let entries = sources().unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert!(include_str!("../../NOTICE").contains(&entries[0].bundled_commit));
         assert!(include_str!("../../NOTICE").contains(&entries[1].bundled_commit));
+        assert!(include_str!("../../NOTICE").contains(&entries[2].bundled_commit));
         assert_eq!(
             entries[0].url,
             "https://github.com/chen-006/meow-llm-detector"
         );
         assert_eq!(entries[1].url, "https://github.com/xqy2006/ModelTrace");
+        assert_eq!(entries[2].url, "https://github.com/Ikaleio/dubias");
         assert!(!valid_sha("../../not-a-commit"));
     }
 }

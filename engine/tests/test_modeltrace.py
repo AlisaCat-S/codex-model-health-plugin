@@ -28,11 +28,11 @@ class ModelTraceTests(unittest.TestCase):
     def score(self, samples):
         return worker.handle({"op": "score", "plan": self.plan, "results": samples})
 
-    def test_vendor_is_exact_and_catalog_has_two_methods(self):
+    def test_vendor_is_exact_and_catalog_has_three_methods(self):
         for name, digest in adapter.SOURCE["files"].items():
             self.assertEqual(hashlib.sha256((adapter.VENDOR / name).read_bytes()).hexdigest(), digest)
         catalogs = worker.handle({"op": "catalog"})["methods"]
-        self.assertEqual([c["method"] for c in catalogs], ["meow", "modeltrace"])
+        self.assertEqual([c["method"] for c in catalogs], ["meow", "modeltrace", "dubias"])
         self.assertEqual(len(catalogs[1]["models"]), 22)
         self.assertEqual(catalogs[1]["family_count"], 2)
         self.assertIn("v6_portable.py", adapter.SOURCE["files"])

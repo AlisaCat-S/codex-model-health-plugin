@@ -45,7 +45,9 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "model-health".into(),
             title: "账号模型体检".into(),
-            description: Some("选择已有账号，使用 Meow 或 ModelTrace 检测模型行为指纹".into()),
+            description: Some(
+                "选择已有账号，使用 Meow、ModelTrace 或 Dubias 检测模型行为指纹".into(),
+            ),
             entry: "web/index.html".into(),
             icon: None,
         }],

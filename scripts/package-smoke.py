@@ -18,6 +18,7 @@ from rpc_fixture import PROTOCOL_VERSION, CallSchedule, decode_frame, encode_fra
 package = Path(sys.argv[1]).resolve()
 continuous = "--continuous" in sys.argv[2:]
 modeltrace = "--modeltrace" in sys.argv[2:]
+dubias = "--dubias" in sys.argv[2:]
 updates_live = "--updates-live" in sys.argv[2:]
 updates = "--updates" in sys.argv[2:] or updates_live
 
@@ -105,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             assert updates and params["method"] == "GET" and not payload
             assert host["http_body"] is None
             url = params["url"]
-            pattern = r"https://api\.github\.com/repos/(chen-006/meow-llm-detector|xqy2006/ModelTrace)/(commits\?per_page=1|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}\?per_page=1&page=2)"
+            pattern = r"https://api\.github\.com/repos/(chen-006/meow-llm-detector|xqy2006/ModelTrace|Ikaleio/dubias)/(commits\?per_page=1|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}\?per_page=1&page=2)"
             assert re.fullmatch(pattern, url), url
             headers = {name: bytes(value).decode() for name, value in params["headers"]}
             assert set(headers) == {"User-Agent", "Accept", "X-GitHub-Api-Version"}
@@ -167,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             host["state"][params["key"]] = {"value": params["value"], "version": version, "schema_version": 1}
             return {"version": version}, b""
         if method == "host.model.execute_stream":
-            assert continuous or modeltrace, "bootstrap must not execute a model"
+            assert continuous or modeltrace or dubias, "bootstrap must not execute a model"
             assert params["account_id"] == "smoke-account" and params["client_key_id"] == "smoke-key"
             assert params["provider"] == "openai" and params["protocol"] == "openai" and params["model"] == "gpt-6-astra"
             assert any(r["value"]["inflight"] and r["value"]["attempts"][-1]["status"] == "pending" for r in host["state"].values())
@@ -312,11 +313,50 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             assert status == 200 and history["runs"][0]["method"] == "modeltrace"
             assert history["runs"][0]["report"] == result["run"]["report"]
             print("MODELTRACE PASS: completed=3/3; candidates=22; open_set_reject=PASS; pinned_account_key=PASS; frozen_plan=PASS; pause_resume=PASS; history=PASS; real_model_calls=0", flush=True)
+        if dubias:
+            if not any(c["method"] == "dubias" for c in catalogs):
+                print("DUBIAS ABSENT: methods=meow,modeltrace; real_model_calls=0", flush=True)
+                sys.exit(1)
+            dub = next(c for c in catalogs if c["method"] == "dubias")
+            assert len(dub["models"]) == 83 and dub["family_count"] == 16
+            status, result = api("api/runs/start", {"method": "dubias", "account_id": "smoke-account", "key_id": "smoke-key",
+                                "request_model": "gpt-6-astra", "claimed_model": "unified", "tier": "fixed"})
+            assert status == 200, result
+            assert result["run"]["account_id"] == "smoke-account"
+            assert result["run"]["account_name"] == "smoke@example.com"
+            run_id = result["run"]["id"]
+            plan = result["run"]["plan"]
+            host["numeric"] = True
+            before = host["executions"]
+            for completed in range(3):
+                status, result = api("api/runs/step", {"id": run_id})
+                assert status == 200, result
+                assert result["run"]["plan"] == plan
+                assert result["run"]["report"]["valid_samples"] == completed + 1
+                if completed == 0:
+                    for action in ("pause", "resume"):
+                        status, response = api("api/runs/control", {"id": run_id, "action": action})
+                        assert status == 200, response
+            assert result["run"]["status"] == "completed" and result["run"]["report"]["valid_samples"] == 3
+            assert result["run"]["report"]["verdict"] == "attributed"
+            assert result["run"]["report"]["analysis"]["decision"] == "scored"
+            assert result["run"]["report"]["analysis"]["probability_status"] == "reference_calibrated"
+            assert len(result["run"]["report"]["analysis"]["results"]) == 83
+            assert len(result["run"]["report"]["family_probabilities"]) == 16
+            assert len({a["job_id"] for a in result["run"]["attempts"]}) == 3
+            assert host["executions"] == before + 3
+            status, restored = api("api/runs/get", {"id": run_id})
+            assert status == 200
+            assert_same(restored["run"], result["run"])
+            status, history = api("api/runs")
+            assert status == 200 and history["runs"][0]["method"] == "dubias"
+            assert history["runs"][0]["report"] == result["run"]["report"]
+            print("DUBIAS PASS: completed=3/3; candidates=83; families=16; calibrated=PASS; pinned_account_key=PASS; frozen_plan=PASS; pause_resume=PASS; history=PASS; real_model_calls=0", flush=True)
         if updates:
             if "sources" not in boot:
-                print("UPDATES ABSENT: sources=0; model_methods=2; real_model_calls=0", flush=True)
+                print("UPDATES ABSENT: sources=0; model_methods=3; real_model_calls=0", flush=True)
                 sys.exit(1)
-            assert [s["method"] for s in boot["sources"]] == ["meow", "modeltrace"]
+            assert [s["method"] for s in boot["sources"]] == ["meow", "modeltrace", "dubias"]
             before_calls = len(host["callbacks"])
             before_state = json.dumps(host["state"], sort_keys=True)
             before_executions = host["executions"]
@@ -338,7 +378,7 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             assert json.dumps(host["state"], sort_keys=True) == before_state
             assert host["executions"] == before_executions
             assert all(m.startswith("host.http.") for m in host["callbacks"][before_calls:])
-            print("UPDATES PASS: sources=2; per_source_cache=PASS; account_key_calls=0; state_changes=0; real_model_calls=0", flush=True)
+            print("UPDATES PASS: sources=3; per_source_cache=PASS; account_key_calls=0; state_changes=0; real_model_calls=0", flush=True)
         assert not host["model_open"], "model EOF was not consumed"
         send({"type": "shutdown"})
         process.wait(timeout=15)

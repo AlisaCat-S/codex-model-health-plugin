@@ -12,7 +12,7 @@ export async function api<T>(path: string, data?: object): Promise<T> {
   return body as T
 }
 
-export type Method = 'meow' | 'modeltrace'
+export type Method = 'meow' | 'modeltrace' | 'dubias'
 export interface MethodCatalog { method: Method; label: string; engine_version: string; id: string; version: string; hash: string; models: {id: string; label?: string}[]; tiers: {id: string; count: number}[]; family_count?: number }
 export interface Catalog { methods: MethodCatalog[] }
 export interface UpstreamSource { method: Method; label: string; url: string; bundled_commit: string }
@@ -21,7 +21,8 @@ export interface Bootstrap { catalog: Catalog; sources: UpstreamSource[]; accoun
 interface ReportBase { valid_samples: number; planned_samples: number; reasons: string[] }
 export interface MeowReport extends ReportBase { method?: 'meow'; verdict: 'match' | 'mismatch' | 'insufficient'; model: string | null; matches: Record<string, number>; thresholds: Record<string, number>; quality_status: string }
 export interface ModelTraceReport extends ReportBase { method: 'modeltrace'; verdict: 'attributed' | 'insufficient'; analysis: null | { prediction_name: string; family_prediction_name: string; decision?: 'accept' | 'reject'; accepted_model?: string | null; accepted_model_name?: string; reject_reason?: string | null; reject_reason_zh?: string | null; unknown_probability?: number; known_total_probability?: number; in_library_probability?: number; results: {model: string; display_name: string; probability: number; in_library_probability?: number}[]; family_probabilities: {family: string; display_name: string; probability: number}[] } }
-export type Report = MeowReport | ModelTraceReport
+export interface DubiasReport extends ReportBase { method: 'dubias'; verdict: 'attributed' | 'insufficient'; family_probabilities: {family: string; display_name: string; probability: number}[]; analysis: null | { decision: 'scored' | 'partial' | 'unscorable' | 'not_model'; prediction: string; prediction_name: string; family_prediction: string; family_prediction_name: string; ranking_score: number | null; probability: number | null; probability_status: 'unavailable' | 'reference_calibrated'; probability_scope: string | null; used_outputs: number; results: {model: string; display_name: string; family: string; family_name: string; score: number; probability: number | null}[]; evidence: {insufficient: boolean; label: string; reason: string; method: string} } }
+export type Report = MeowReport | ModelTraceReport | DubiasReport
 export interface Attempt { job_id: string; status: string; error?: string | null; error_code?: string; http_status?: number | null; send_state?: 'not_sent' | 'sent' | 'ambiguous'; category?: string; answer?: string; answer_truncated?: boolean; request_id?: string | null; response_id?: string | null; usage?: {input_tokens?: number | null; output_tokens?: number | null} }
 export type Status = 'ready' | 'running' | 'paused' | 'completed' | 'stopped'
 export interface ExecutionState { background?: boolean; queued_at?: number | null; task_error?: string | null; data_error?: string | null }
