@@ -642,7 +642,7 @@ async fn run_account_name_prefers_trimmed_email_and_falls_back_to_name() {
 
 const MEOW_SHA: &str = "dc608d5c097abf96575d5b34f49952ddbd27c281";
 const TRACE_SHA: &str = "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac";
-const DUBIAS_SHA: &str = "720dadf3589b2db2ca4f3646f688915349631bfb";
+const DUBIAS_SHA: &str = "6140828b5d2831af20851305f1dbd5758d2b041a";
 
 fn github_reply(host: &mut Host, status: u16, body: Value) {
     host.http

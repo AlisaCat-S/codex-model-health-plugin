@@ -14,11 +14,11 @@
 | --- | --- | --- |
 | [Meow LLM Detector — chen-006](https://github.com/chen-006/meow-llm-detector) | 题目、响应解析、答案归一化与行为概率评分；引擎 4.5.4 / 基线 4.5.3-predictive.2；[提交 dc608d5](https://github.com/chen-006/meow-llm-detector/tree/dc608d5c097abf96575d5b34f49952ddbd27c281) | [PolyForm Noncommercial 1.0.0](vendor/meow/LICENSE) |
 | [ModelTrace — xqy2006](https://github.com/xqy2006/ModelTrace) | 原始 v6 开集指纹算法（`fingerprint.py` / `v6_portable.py`）与统一候选库（22 模型）；[提交 09a0ae5](https://github.com/xqy2006/ModelTrace/tree/09a0ae5009d943aa6cb5dd3c914b83b7e70826ac) | [MIT](vendor/modeltrace/LICENSE) |
-| [Dubias — Ikaleio](https://github.com/Ikaleio/dubias) | 离线 `lmfpd` 挑战模板与多视角闭集校准评分器（`shared_detector.bin`，83 模型 / 16 家族）；[提交 720dadf](https://github.com/Ikaleio/dubias/tree/720dadf3589b2db2ca4f3646f688915349631bfb) | [MIT](vendor/dubias/LICENSE) |
+| [Dubias — Ikaleio](https://github.com/Ikaleio/dubias) | 离线 `lmfpd` 挑战模板与多视角闭集校准评分器（`shared_detector.bin`，83 模型 / 16 家族）；[提交 6140828](https://github.com/Ikaleio/dubias/tree/6140828b5d2831af20851305f1dbd5758d2b041a) | [MIT](vendor/dubias/LICENSE) |
 
 宿主集成使用 [Codex Proxy 公开 SDK](https://github.com/zyycn/codex-proxy-rs/tree/11fe2359ebc75bc03c1ff7227e5ef9c3146d6a29/backend/crates/gateway-plugin/sdk)（v3.65.0，插件 RPC 协议 v7）、[@codex-proxy/ui](https://github.com/zyycn/codex-proxy-ui) v0.15.0，并参考 [官方插件示例与规范](https://github.com/zyycn/codex-proxy-plugins)。
 
-插件 **v0.6.0 对应宿主 v3.65.0 / UI v0.15.0**，兼容下限仍为 **3.37.2**：新增 **Dubias**（`Ikaleio/dubias` 提交 `720dadf`）作为第三个离线行为指纹检测方法（83 个模型 / 16 个家族，多语言数字序列挑战与闭集温度校准），并将内置 Python 引擎改为 `--onedir` + `.tar.xz` 打包以在 32 MiB 包限制内同时容纳全部三套检测引擎。SDK 保持 RPC v7、management v2、maintenance v1 与本插件全部已有回调合同不变，新增清单重复键与大小写路径校验；宿主新增 OpenAI SIWC 账号认证（使用稳定 `upstream_user_id` subject 参与身份校验）、移除原生跨协议内置转换（本插件继续使用原生 `openai` Responses）。UI v0.15.0 为旧宿主缺失的 `ZSegmented` / `ZButton` / 弹层等新增 `--z-*` Token 提供 `:root` 回退，并适配可筛选 `ZSelect` 内联搜索输入。ModelTrace 为上游 v6 开集归因（提交 `09a0ae5`，22 候选模型，支持库外/置信度不足自动拒绝归因）；Meow 核对上游仍为 `dc608d5` 无更新。差异及验证见 [SDK 适配分析](docs/sdk-upgrade-2026-12-14.md)。更旧宿主请保留匹配的旧插件。已发布制品以包内清单为准。
+插件 **v0.6.1 对应宿主 v3.65.0 / UI v0.15.0**，兼容下限仍为 **3.37.2**：内置 **Dubias** 同步至上游提交 `6140828`（`Ikaleio/dubias`，83 个模型 / 16 个家族，多语言数字序列挑战与闭集温度校准；离线评分模块与参考库文件哈希不变），内置 Python 引擎采用 `--onedir` + `.tar.xz` 打包以在 32 MiB 包限制内同时容纳全部三套检测引擎。SDK 保持最新正式版 v3.65.0（RPC v7、management v2、maintenance v1 与本插件全部已有回调合同不变，新增清单重复键与大小写路径校验；宿主新增 OpenAI SIWC 账号认证（使用稳定 `upstream_user_id` subject 参与身份校验）、移除原生跨协议内置转换，本插件继续使用原生 `openai` Responses）。UI v0.15.0 为旧宿主缺失的 `ZSegmented` / `ZButton` / 弹层等新增 `--z-*` Token 提供 `:root` 回退，并适配可筛选 `ZSelect` 内联搜索输入。ModelTrace 为上游 v6 开集归因（提交 `09a0ae5`，22 候选模型，支持库外/置信度不足自动拒绝归因）；Meow 核对上游仍为 `dc608d5` 无更新。差异及验证见 [SDK 适配分析](docs/sdk-upgrade-2026-12-14.md)。更旧宿主请保留匹配的旧插件。已发布制品以包内清单为准。
 
 完整集成包按 [PolyForm Noncommercial 1.0.0](LICENSE) 分发，包含非商业用途条件；ModelTrace 等第三方文件仍保留各自的许可证。本仓库是源码公开项目，不将整个包宣称为 MIT 或无商业用途限制。原始版权声明、第三方组件声明与依赖许可证见 [NOTICE](NOTICE)，安装包中也附带相关文件。
 
@@ -26,7 +26,7 @@
 
 | 项目 | 当前支持 |
 | --- | --- |
-| 插件 ID / 版本 | `local.model-health` / `0.6.0` |
+| 插件 ID / 版本 | `local.model-health` / `0.6.1` |
 | 宿主清单范围 | `>=3.37.2, <4.0.0`（插件 RPC 协议 v7、management v2、maintenance v1）；源码适配与离线协议验证基于 3.65.0 SDK，页面使用 UI v0.15.0 的 `z` 主题桥 |
 | Release 平台 | Linux x86_64 与 ARM64（aarch64），glibc 2.36+（如 Debian 12）；不适用于 Alpine/musl 或 Windows |
 | 运行方式 | `trustedProcess`，插件以宿主系统身份运行，安装代表完整信任；不是操作系统沙箱 |
@@ -36,7 +36,7 @@
 
 ```text
 仓库：AlisaCat-S/codex-model-health-plugin
-版本标签：留空查询本分支最新构建（v0.6.0-<UTC 时间戳>）
+版本标签：留空查询本分支最新构建（v0.6.1-<UTC 时间戳>）
 ```
 
 按服务器架构选择制品：AMD64/Intel 64 选 `local.model-health-<版本>-x86_64-unknown-linux-gnu.tar.gz`，ARM64 选 `local.model-health-<版本>-aarch64-unknown-linux-gnu.tar.gz`，核对平台与摘要后安装并启用。也可从 [Releases](https://github.com/AlisaCat-S/codex-model-health-plugin/releases) 下载对应文件，通过“上传包”安装。请不要上传 GitHub 自动生成的 **Source code (zip/tar.gz)**，它们是源码而不是插件制品。
@@ -86,7 +86,7 @@ Meow 报告给出行为匹配、行为偏移或证据不足。ModelTrace v6 报�
 - 支持宿主返回的 Responses SSE 与 WebSocket 事件，统一交给原解析器判定完成、错误与拒答；读至宿主 EOF 后才评分。非流式错误只显示载荷类型及可用的 HTTP 状态/传输方式，不保存原始错误正文；用请求 ID 关联宿主详情。
 - 完整保留 Meow 的题目、参数、SSE 解析、答案归一化和概率评分。原源码放在 `vendor/meow`，文件哈希没有改变。Meow 版本 4.5.4；基线内容哈希冻结在每次任务中。
 - ModelTrace 的原始 `fingerprint.py`、`v6_portable.py` 和统一候选库固定在上游提交 `09a0ae5009d943aa6cb5dd3c914b83b7e70826ac`，来源及逐文件哈希见 `vendor/modeltrace/SOURCE.json`。复用原始 v6 随机题目生成（308–342 个整数）、数字解析、纯 NumPy 多视角去混杂特征与开集绝对优势拒绝决策及家族聚合，不引入原项目的网络服务或 API Key 表单。
-- Dubias 的离线 `lmfpd` 模块与 `shared_detector.bin` 固定在上游提交 `720dadf3589b2db2ca4f3646f688915349631bfb`（另从 `unified_bank.json` 裁剪导出仅含 83 个模型标识与家族名称的 `bank_meta.json`，省略 20 MiB 原始参考统计与在线下载依赖），来源及逐文件哈希见 `vendor/dubias/SOURCE.json`。复用原始多语言随机题目生成（11 种语言、292–332 个整数）、数字解析、序列形态检查及频率 + 位置双头温度校准排序，不开启可选分词器探测，也不引入原项目网络代理或在线缓存逻辑。
+- Dubias 的离线 `lmfpd` 模块与 `shared_detector.bin` 固定在上游提交 `6140828b5d2831af20851305f1dbd5758d2b041a`（另从 `unified_bank.json` 裁剪导出仅含 83 个模型标识与家族名称的 `bank_meta.json`，省略 20 MiB 原始参考统计与在线下载依赖），来源及逐文件哈希见 `vendor/dubias/SOURCE.json`。复用原始多语言随机题目生成（11 种语言、292–332 个整数）、数字解析、序列形态检查及频率 + 位置双头温度校准排序，不开启可选分词器探测，也不引入原项目网络代理或在线缓存逻辑。
 - ModelTrace 与 Dubias 均生成 3 份独立题目后持久化，断点续测与失败重试保留题目和检测方法。通过现有 Responses 流发送单条用户消息，采样使用供应商默认值，不套用 Meow 的 256-token 短答参数。沿用插件模型流读取阶段 90 秒上限（不含此前的请求建立）、后台串行执行、遇错人工续测和 50% 重试预算（3 个有效样本、最多 5 次尝试），而非原网页的自动重试流程。
 - 后台任务以带排队时间的 `ready` 表示排队，逐题 `ready → running → ready/paused/completed`；显式停止转 `stopped`。发送前先写 pending，异常中断后按一次未知结果计入预算。首轮所有题优先于重试；成功样本不重复计数。
 - 全局推理并发为 1；网络等待时释放状态锁。页面暂停/结束保留当前题的结果。每题发送前及续测时核对账号 ID、平台、启用状态和冻结的上游身份；Cookie 回写、令牌刷新导致的凭据版本变化不视作换号，认证类型或上游身份变化则中止续测。

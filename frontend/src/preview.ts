@@ -6,11 +6,11 @@ const params = new URLSearchParams(location.search)
 const sources: UpstreamSource[] = [
   {method:'meow',label:'Meow',url:'https://github.com/chen-006/meow-llm-detector',bundled_commit:'dc608d5c097abf96575d5b34f49952ddbd27c281'},
   {method:'modeltrace',label:'ModelTrace',url:'https://github.com/xqy2006/ModelTrace',bundled_commit:'09a0ae5009d943aa6cb5dd3c914b83b7e70826ac'},
-  {method:'dubias',label:'Dubias',url:'https://github.com/Ikaleio/dubias',bundled_commit:'720dadf3589b2db2ca4f3646f688915349631bfb'},
+  {method:'dubias',label:'Dubias',url:'https://github.com/Ikaleio/dubias',bundled_commit:'6140828b5d2831af20851305f1dbd5758d2b041a'},
 ]
 const catalog: MethodCatalog = {method:'meow',label:'Meow',engine_version:'4.5.4',id:'meow-gpt-other-cap98',version:'4.5.3-predictive.2',hash:'00846ce198b9366fadbabc0bb4b9c5f002ec84dc49a27cba3d8f9b33218fac3c',models:[{id:'gpt-6-astra'},{id:'gpt-5.6-sol'}],tiers:[{id:'low',count:36},{id:'medium',count:72},{id:'high',count:108}]}
 const trace: MethodCatalog = {method:'modeltrace',label:'ModelTrace',engine_version:'09a0ae5',id:'modeltrace-unified',version:'09a0ae5',hash:'77e3a4b469ffdd8de4a546cc790cf71b72caf6e3de777ccb82e2ce9d39b697f7',family_count:2,tiers:[{id:'fixed',count:3}],models:['gpt-5.4','gpt-5.5','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-astra','gpt-6.2-sol','claude-haiku-4-5-20251001','claude-sonnet-4-6','claude-sonnet-5','claude-opus-4-6','claude-opus-4-7','claude-opus-4-8','claude-opus-5','claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5'].map(id=>({id}))}
-const dubiasCatalog: MethodCatalog = {method:'dubias',label:'Dubias',engine_version:'720dadf',id:'dubias-shared-v2',version:'2026-12-14',hash:'37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7',family_count:16,tiers:[{id:'fixed',count:3}],models:Array.from({length:83},(_,i)=>({id:i===0?'gpt-6-astra':`preview-model-${i}`,label:i===0?'gpt-6-astra/6.1-sol':`preview-model-${i}`}))}
+const dubiasCatalog: MethodCatalog = {method:'dubias',label:'Dubias',engine_version:'6140828',id:'dubias-shared-v2',version:'2026-12-14',hash:'37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7',family_count:16,tiers:[{id:'fixed',count:3}],models:Array.from({length:83},(_,i)=>({id:i===0?'gpt-6-astra':`preview-model-${i}`,label:i===0?'gpt-6-astra/6.1-sol':`preview-model-${i}`}))}
 const methods: Catalog = {methods:[catalog,trace,dubiasCatalog]}
 const previewAccounts = [
   {id:'demo-a',name:'OPENAI账号',email:'primary@example.com',plan:'pro'},

@@ -57,6 +57,8 @@ class DubiasTests(unittest.TestCase):
         catalogs = worker.handle({"op": "catalog"})["methods"]
         self.assertEqual([c["method"] for c in catalogs], ["meow", "modeltrace", "dubias"])
         dubias = catalogs[2]
+        self.assertEqual(adapter.SOURCE["commit"], "6140828b5d2831af20851305f1dbd5758d2b041a")
+        self.assertEqual(dubias["engine_version"], "6140828")
         self.assertEqual(dubias["id"], "dubias-shared-v2")
         self.assertEqual(len(dubias["models"]), 83)
         self.assertEqual(dubias["family_count"], 16)
