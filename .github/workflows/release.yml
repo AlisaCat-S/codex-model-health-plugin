@@ -186,9 +186,26 @@ jobs:
           完整安装说明见仓库 README。
           EOF
           )"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $TAG already exists, uploading with --clobber"
+          publish_release() {
+            if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes "$NOTES" --repo "$GITHUB_REPOSITORY"
+            fi
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" dist/* --title "$TAG" --notes "$NOTES" --latest --repo "$GITHUB_REPOSITORY"
-          fi
+            gh release edit "$TAG" --draft=false --title "$TAG" --notes "$NOTES" --latest --repo "$GITHUB_REPOSITORY"
+          }
+
+          attempt=1
+          max_attempts=5
+          while true; do
+            if publish_release; then
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "failed to publish release $TAG after $max_attempts attempts" >&2
+              exit 1
+            fi
+            delay=$((attempt * 10))
+            echo "release publish attempt $attempt failed; retrying in ${delay}s..." >&2
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
