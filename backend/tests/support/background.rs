@@ -7,14 +7,14 @@ struct Schedule {
     suspended: bool,
     resident: BTreeSet<u64>,
 }
-struct Background {
+pub(super) struct Background {
     peer: Peer,
     id: u64,
     calls: BTreeMap<u64, Schedule>,
 }
 
 impl Background {
-    async fn new(mut peer: Peer, timeout_ms: u64) -> Self {
+    pub(super) async fn new(mut peer: Peer, timeout_ms: u64) -> Self {
         let id = peer.sequence;
         peer.sequence += 2;
         peer.send(Frame::control(Message::Call {
@@ -109,7 +109,7 @@ impl Background {
         }
         None
     }
-    async fn until(&mut self, host: &mut Host, done: impl Fn(&Host) -> bool) {
+    pub(super) async fn until(&mut self, host: &mut Host, done: impl Fn(&Host) -> bool) {
         while !done(host) {
             assert!(
                 self.tick(host).await.is_none(),
@@ -117,7 +117,7 @@ impl Background {
             );
         }
     }
-    async fn api(
+    pub(super) async fn api(
         &mut self,
         path: &str,
         input: Option<Value>,
@@ -139,7 +139,7 @@ impl Background {
             }
         }
     }
-    async fn cancel(mut self, host: &mut Host) -> Peer {
+    pub(super) async fn cancel(mut self, host: &mut Host) -> Peer {
         self.peer
             .send(Frame::control(Message::Cancel { id: self.id }))
             .await;

@@ -5,6 +5,7 @@ use crate::{
     host,
     management::{self, excerpt},
     now_ms,
+    scheduler::{self, StepOutcome},
 };
 use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
 use std::time::Duration;
@@ -76,6 +77,7 @@ pub(crate) async fn initialize(service: &Service, host: &HostClient) -> Result<(
             host::write(host, &run, Some(version)).await?;
         }
     }
+    scheduler::recover_on_start(host).await?;
     state.initialized = true;
     state.recovery_reason = None;
     Ok(())
@@ -125,9 +127,26 @@ async fn cycle(service: &Service, host: &HostClient) -> Result<(), PluginFault> 
                 .map(|(r, _)| r.id.clone())
         };
         let Some(id) = next else {
+            let scheduled =
+                tokio::time::timeout(ATTEMPT_BUDGET, scheduler::step_if_due(service, host)).await;
+            let next_due_ms = match scheduled {
+                Ok(Ok(StepOutcome::RanWork)) => continue,
+                Ok(Ok(StepOutcome::Idle { next_due_ms })) => next_due_ms,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(PluginFault::new(
+                        ErrorCode::Timeout,
+                        "定时巡检单题执行达到 120 秒上限，等待状态恢复",
+                    ));
+                }
+            };
             // Also discover a committed enqueue if its page call was cancelled
             // immediately after the write, before it could send the local wake-up.
-            let wait = (remaining - HANDOFF_MARGIN).min(Duration::from_secs(5));
+            let mut wait = (remaining - HANDOFF_MARGIN).min(Duration::from_secs(5));
+            if let Some(due_ms) = next_due_ms {
+                let until_due = due_ms.saturating_sub(now_ms()).max(100);
+                wait = wait.min(Duration::from_millis(until_due));
+            }
             let _ = tokio::time::timeout(wait, service.wake.notified()).await;
             continue;
         };

@@ -16,6 +16,8 @@ use tokio::io::{AsyncReadExt, DuplexStream, ReadHalf, WriteHalf};
 
 #[path = "support/background.rs"]
 mod background;
+#[path = "support/scheduled.rs"]
+mod scheduled;
 #[path = "support/stream.rs"]
 mod stream;
 use stream::{json_wire, wire};
@@ -331,6 +333,17 @@ async fn rpc_v7_cancelled_resume_cannot_be_revived_by_a_late_grant() {
 #[derive(Default)]
 struct Host {
     state: BTreeMap<String, (Value, u64)>,
+    extra_state: BTreeMap<String, BTreeMap<String, (Value, u64)>>,
+    custom_accounts: Option<Vec<Value>>,
+    custom_groups: Vec<Value>,
+    account_groups_map: BTreeMap<String, Vec<String>>,
+    disabled_accounts: Vec<String>,
+    enabled_accounts: Vec<String>,
+    fail_disable_account: bool,
+    state_gets: Vec<(String, String)>,
+    account_answer_queues: BTreeMap<String, VecDeque<String>>,
+    account_answer_overrides: BTreeMap<String, String>,
+    current_execution_account: Option<String>,
     executions: Vec<Value>,
     bodies: Vec<Value>,
     fail: bool,
@@ -348,6 +361,8 @@ struct Host {
     callbacks: Vec<String>,
     http: VecDeque<(u16, Vec<u8>)>,
     http_body: Option<Vec<u8>>,
+    dispatch_bodies: BTreeMap<String, Vec<u8>>,
+    dispatch_seq: u64,
     http_requests: Vec<Value>,
     http_failure: bool,
     reject_completed_write: bool,
@@ -357,6 +372,11 @@ fn account(id: &str, revision: u64) -> Value {
 }
 impl Host {
     fn account(&self, id: &str) -> Value {
+        if let Some(custom) = &self.custom_accounts
+            && let Some(found) = custom.iter().find(|a| a["account_id"] == id)
+        {
+            return found.clone();
+        }
         let revision = if self.revision_changed { 2 } else { 1 }
             + if self.refresh_each_request {
                 self.executions.len() as u64
@@ -381,6 +401,160 @@ impl Host {
         self.callbacks.push(method.into());
         let metadata = |value| Ok((value, vec![]));
         match method {
+            "host.http.dispatch" => {
+                let uri = params["uri"].as_str().unwrap_or("");
+                let http_method = params["method"].as_str().unwrap_or("");
+                if http_method == "GET" && uri.starts_with("/api/admin/account-groups/options") {
+                    let body = serde_json::to_vec(&json!({
+                        "code": 200,
+                        "message": "OK",
+                        "data": {
+                            "items": self.custom_groups,
+                            "page": {"page": 1, "pageSize": 200, "total": self.custom_groups.len(), "totalPages": 1},
+                            "configRevision": 1
+                        }
+                    }))
+                    .unwrap();
+                    self.dispatch_seq += 1;
+                    let handle = format!("body-{}", self.dispatch_seq);
+                    self.dispatch_bodies.insert(handle.clone(), body);
+                    let reply = gateway_plugin_sdk::call::middleware::http::Response {
+                        status: 200,
+                        version: gateway_plugin_sdk::call::middleware::http::Version::Http11,
+                        headers: vec![gateway_plugin_sdk::call::middleware::MiddlewareHeader {
+                            name: "content-type".into(),
+                            value: b"application/json".to_vec(),
+                        }],
+                        body: gateway_plugin_sdk::call::middleware::http::Body::Handle { handle },
+                        response: None,
+                        session: false,
+                    };
+                    return Ok((serde_json::to_value(reply).unwrap(), vec![]));
+                }
+                if http_method == "POST" && uri == "/api/admin/accounts/batch-update" {
+                    let req: Value = serde_json::from_slice(&payload).unwrap();
+                    let ids: Vec<String> = req["accountIds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    let enabled = req["enabled"].as_bool().unwrap();
+                    if !enabled && self.fail_disable_account {
+                        let body = serde_json::to_vec(&json!({
+                            "code": 500,
+                            "message": "模拟宿主禁用账号失败"
+                        }))
+                        .unwrap();
+                        self.dispatch_seq += 1;
+                        let handle = format!("body-{}", self.dispatch_seq);
+                        self.dispatch_bodies.insert(handle.clone(), body);
+                        let reply = gateway_plugin_sdk::call::middleware::http::Response {
+                            status: 500,
+                            version: gateway_plugin_sdk::call::middleware::http::Version::Http11,
+                            headers: vec![gateway_plugin_sdk::call::middleware::MiddlewareHeader {
+                                name: "content-type".into(),
+                                value: b"application/json".to_vec(),
+                            }],
+                            body: gateway_plugin_sdk::call::middleware::http::Body::Handle { handle },
+                            response: None,
+                            session: false,
+                        };
+                        return Ok((serde_json::to_value(reply).unwrap(), vec![]));
+                    }
+                    for id in &ids {
+                        if enabled {
+                            self.enabled_accounts.push(id.clone());
+                        } else {
+                            self.disabled_accounts.push(id.clone());
+                        }
+                        if let Some(custom) = &mut self.custom_accounts
+                            && let Some(acct) = custom.iter_mut().find(|a| a["account_id"] == *id)
+                        {
+                            acct["enabled"] = json!(enabled);
+                        }
+                    }
+                    let body = serde_json::to_vec(&json!({
+                        "code": 200,
+                        "message": "OK",
+                        "data": {"accountIds": ids, "configRevision": 2}
+                    }))
+                    .unwrap();
+                    self.dispatch_seq += 1;
+                    let handle = format!("body-{}", self.dispatch_seq);
+                    self.dispatch_bodies.insert(handle.clone(), body);
+                    let reply = gateway_plugin_sdk::call::middleware::http::Response {
+                        status: 200,
+                        version: gateway_plugin_sdk::call::middleware::http::Version::Http11,
+                        headers: vec![gateway_plugin_sdk::call::middleware::MiddlewareHeader {
+                            name: "content-type".into(),
+                            value: b"application/json".to_vec(),
+                        }],
+                        body: gateway_plugin_sdk::call::middleware::http::Body::Handle { handle },
+                        response: None,
+                        session: false,
+                    };
+                    return Ok((serde_json::to_value(reply).unwrap(), vec![]));
+                }
+                Err(PluginFault::new(
+                    ErrorCode::Unsupported,
+                    format!("unexpected dispatch {http_method} {uri}"),
+                ))
+            }
+            "host.http.body_read" => {
+                let handle = params["handle"].as_str().unwrap();
+                let body = self.dispatch_bodies.get_mut(handle).unwrap();
+                if body.is_empty() {
+                    self.dispatch_bodies.remove(handle);
+                    return metadata(json!({"eof":true,"trailers":null}));
+                }
+                let max = params["maximum_bytes"].as_u64().unwrap() as usize;
+                let len = body.len().min(max);
+                let chunk: Vec<u8> = body.drain(..len).collect();
+                Ok((json!({"eof":false,"trailers":null}), chunk))
+            }
+            "host.http.body_close" => {
+                let handle = params["handle"].as_str().unwrap();
+                self.dispatch_bodies.remove(handle);
+                metadata(json!({}))
+            }
+            "host.data.accounts.list" => {
+                assert_eq!(params, json!({}));
+                let list: Vec<Value> = if let Some(custom) = &self.custom_accounts {
+                    custom
+                        .iter()
+                        .map(|a| {
+                            let id = a["account_id"].as_str().unwrap();
+                            json!({
+                                "account_id": id,
+                                "provider_id": a["provider_id"],
+                                "name": a["name"],
+                                "email": a["email"],
+                                "group_ids": self.account_groups_map.get(id).cloned().unwrap_or_default(),
+                                "enabled": a["enabled"],
+                                "updated_at_ms": 1700000000000_i64
+                            })
+                        })
+                        .collect()
+                } else {
+                    vec!["account-a", "account-b"]
+                        .into_iter()
+                        .map(|id| {
+                            json!({
+                                "account_id": id,
+                                "provider_id": "openai",
+                                "name": id,
+                                "email": Value::Null,
+                                "group_ids": self.account_groups_map.get(id).cloned().unwrap_or_default(),
+                                "enabled": true,
+                                "updated_at_ms": 1700000000000_i64
+                            })
+                        })
+                        .collect()
+                };
+                let body = json!({"schema_version":1,"accounts":list,"next_cursor":Value::Null});
+                Ok((json!({}), serde_json::to_vec(&body).unwrap()))
+            }
             "host.http.do_stream" => {
                 assert!(payload.is_empty());
                 assert_eq!(params["method"], "GET");
@@ -444,6 +618,10 @@ impl Host {
             }
             "host.auth.list" => {
                 assert_eq!(params, json!({}));
+                if let Some(custom) = &self.custom_accounts {
+                    let body = json!({"accounts":custom,"next_cursor":Value::Null});
+                    return Ok((json!({}), serde_json::to_vec(&body).unwrap()));
+                }
                 let query: Value = serde_json::from_slice(&payload).unwrap();
                 let next = query["cursor"].is_null();
                 let body = json!({"accounts":[self.account(if next {"account-a"} else {"account-b"})],"next_cursor":if next || self.repeat_cursor {json!("account-a")}else{Value::Null}});
@@ -451,11 +629,14 @@ impl Host {
             }
             "host.auth.get_runtime" => {
                 let query: Value = serde_json::from_slice(&payload).unwrap();
-                Ok((
-                    json!({}),
-                    serde_json::to_vec(&self.account(query["account_id"].as_str().unwrap()))
-                        .unwrap(),
-                ))
+                let aid = query["account_id"].as_str().unwrap();
+                if let Some(custom) = &self.custom_accounts {
+                    let Some(found) = custom.iter().find(|a| a["account_id"] == aid) else {
+                        return Err(PluginFault::new(ErrorCode::Rejected, "account not found"));
+                    };
+                    return Ok((json!({}), serde_json::to_vec(found).unwrap()));
+                }
+                Ok((json!({}), serde_json::to_vec(&self.account(aid)).unwrap()))
             }
             "host.keys.list" => {
                 let next = params["cursor"].is_null();
@@ -469,42 +650,98 @@ impl Host {
                 metadata(json!({"models":["gpt-6-astra"]}))
             }
             "host.state.get" => {
-                assert_eq!(params["namespace"], "runs");
-                let record = self.state.get(params["key"].as_str().unwrap()).map(
-                    |(value, version)| json!({"value":value,"version":version,"schema_version":1}),
-                );
+                let ns = params["namespace"].as_str().unwrap();
+                let key = params["key"].as_str().unwrap();
+                self.state_gets.push((ns.to_owned(), key.to_owned()));
+                let map = if ns == "runs" {
+                    Some(&self.state)
+                } else {
+                    assert!(matches!(ns, "schedules" | "schedule_logs"));
+                    self.extra_state.get(ns)
+                };
+                let record = map.and_then(|m| m.get(key)).map(|(value, version)| {
+                    json!({"value":value,"version":version,"schema_version":1})
+                });
                 metadata(json!({"record":record}))
             }
             "host.state.put" => {
-                assert_eq!(params["namespace"], "runs");
-                if self.reject_completed_write
-                    && params["value"]["attempts"]
-                        .as_array()
-                        .is_some_and(|a| a.last().is_some_and(|a| a["status"] != "pending"))
-                {
-                    return Err(PluginFault::new(
-                        ErrorCode::Fault,
-                        "fixture state unavailable",
-                    ));
-                }
+                let ns = params["namespace"].as_str().unwrap();
                 let key = params["key"].as_str().unwrap().to_string();
-                let current = self.state.get(&key).map(|(_, v)| *v);
-                if current != params["expected_version"].as_u64() {
+                if ns == "runs" {
+                    if self.reject_completed_write
+                        && params["value"]["attempts"]
+                            .as_array()
+                            .is_some_and(|a| a.last().is_some_and(|a| a["status"] != "pending"))
+                    {
+                        return Err(PluginFault::new(
+                            ErrorCode::Fault,
+                            "fixture state unavailable",
+                        ));
+                    }
+                    let current = self.state.get(&key).map(|(_, v)| *v);
+                    if current != params["expected_version"].as_u64() {
+                        return Err(PluginFault::new(ErrorCode::Conflict, "CAS conflict"));
+                    }
+                    let version = current.unwrap_or(0) + 1;
+                    self.state.insert(key, (params["value"].clone(), version));
+                    metadata(json!({"version":version}))
+                } else {
+                    assert!(matches!(ns, "schedules" | "schedule_logs"));
+                    let map = self.extra_state.entry(ns.to_owned()).or_default();
+                    let current = map.get(&key).map(|(_, v)| *v);
+                    if current != params["expected_version"].as_u64() {
+                        return Err(PluginFault::new(ErrorCode::Conflict, "CAS conflict"));
+                    }
+                    let version = current.unwrap_or(0) + 1;
+                    map.insert(key, (params["value"].clone(), version));
+                    metadata(json!({"version":version}))
+                }
+            }
+            "host.state.delete" => {
+                let ns = params["namespace"].as_str().unwrap();
+                let key = params["key"].as_str().unwrap();
+                assert!(matches!(ns, "runs" | "schedules" | "schedule_logs"));
+                let map = if ns == "runs" {
+                    Some(&mut self.state)
+                } else {
+                    self.extra_state.get_mut(ns)
+                };
+                let Some(map) = map else {
+                    return metadata(json!({"deleted":false}));
+                };
+                let Some((_, ver)) = map.get(key) else {
+                    return metadata(json!({"deleted":false}));
+                };
+                if *ver != params["expected_version"].as_u64().unwrap() {
                     return Err(PluginFault::new(ErrorCode::Conflict, "CAS conflict"));
                 }
-                let version = current.unwrap_or(0) + 1;
-                self.state.insert(key, (params["value"].clone(), version));
-                metadata(json!({"version":version}))
+                map.remove(key);
+                metadata(json!({"deleted":true}))
             }
             "host.model.execute_stream" => {
-                assert_eq!(params["account_id"], "account-b");
+                if self.custom_accounts.is_none() {
+                    assert_eq!(params["account_id"], "account-b");
+                }
                 assert_eq!(params["client_key_id"], "key-b");
                 assert_eq!(params["provider"], "openai");
                 assert_eq!(params["protocol"], "openai");
                 assert_eq!(params["model"], "gpt-6-astra");
-                assert!(self.state.values().any(|(v, _)| v["inflight"].is_string()
-                    && v["attempts"].as_array().unwrap().last().unwrap()["status"] == "pending"));
+                let has_pending_run = self.state.values().any(|(v, _)| {
+                    v["inflight"].is_string()
+                        && v["attempts"].as_array().unwrap().last().unwrap()["status"] == "pending"
+                });
+                let has_pending_scheduled = self
+                    .extra_state
+                    .get("schedules")
+                    .and_then(|m| m.get("active-check"))
+                    .is_some_and(|(v, _)| {
+                        v["inflight"].is_string()
+                            && v["attempts"].as_array().unwrap().last().unwrap()["status"]
+                                == "pending"
+                    });
+                assert!(has_pending_run || has_pending_scheduled);
                 assert!(!self.model_open, "previous model stream was not released");
+                self.current_execution_account = params["account_id"].as_str().map(str::to_owned);
                 self.executions.push(params);
                 let body: Value = serde_json::from_slice(&payload).unwrap();
                 assert_eq!(body["stream"], true);
@@ -543,7 +780,20 @@ impl Host {
                         .as_str()
                         .unwrap()
                         .to_lowercase();
-                    let answer = if let Some(override_answer) = &self.answer_override {
+                    let answer = if let Some(queued) = self
+                        .current_execution_account
+                        .as_deref()
+                        .and_then(|aid| self.account_answer_queues.get_mut(aid))
+                        .and_then(VecDeque::pop_front)
+                    {
+                        queued
+                    } else if let Some(override_answer) = self
+                        .current_execution_account
+                        .as_deref()
+                        .and_then(|aid| self.account_answer_overrides.get(aid))
+                    {
+                        override_answer.clone()
+                    } else if let Some(override_answer) = &self.answer_override {
                         override_answer.clone()
                     } else if self.numeric_answer {
                         (0..332)

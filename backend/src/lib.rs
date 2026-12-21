@@ -3,6 +3,10 @@ pub mod engine;
 mod host;
 mod management;
 mod runner;
+pub mod schedule;
+mod schedule_api;
+mod schedule_store;
+mod scheduler;
 mod updates;
 
 use gateway_plugin_sdk::{
@@ -16,6 +20,8 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 pub(crate) struct RuntimeState {
     initialized: bool,
     recovery_reason: Option<String>,
+    last_schedule_sync_ms: u64,
+    schedule_sync_dirty: bool,
 }
 
 pub(crate) struct Service {

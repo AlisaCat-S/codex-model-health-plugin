@@ -28,3 +28,222 @@ export type Status = 'ready' | 'running' | 'paused' | 'completed' | 'stopped'
 export interface ExecutionState { background?: boolean; queued_at?: number | null; task_error?: string | null; data_error?: string | null }
 export interface Run extends ExecutionState { id: string; created_at: number; updated_at: number; account_id: string; account_name: string; key_name: string; plan: {method?: Method; engine_version: string; id: string; hash: string; version: string; tier: string; claimed_model: string; request_model: string; jobs: {job_id: string}[]; retry_budget: number}; status: Status; attempts: Attempt[]; inflight: string | null; report: Report }
 export interface History extends ExecutionState { id: string; method?: Method; created_at: number; account_name: string; account_id: string; key_name: string; request_model: string; claimed_model: string; tier: string; baseline_hash: string; status: Status; attempts: number; planned: number; report: Report }
+
+export type TargetType = 'group' | 'account'
+export type ScheduleMode = 'interval' | 'window_interval'
+export type CheckDecision = 'pass' | 'degraded' | 'error'
+export type ActionTaken = 'none' | 'disabled' | 'disable_failed'
+
+export interface ScheduleConfig {
+  mode: ScheduleMode
+  interval_min_hours: number
+  interval_max_hours: number
+  window_start_minute?: number | null
+  window_end_minute?: number | null
+  timezone_offset_minutes: number
+  jitter_minutes: number
+}
+
+export interface StorageStats {
+  runs_bytes: number
+  runs_records: number
+  runs_limit_bytes: number
+  schedules_bytes: number
+  schedules_records: number
+  schedules_limit_bytes: number
+  logs_bytes: number
+  logs_records: number
+  logs_limit_bytes: number
+  total_bytes: number
+  total_records: number
+  total_limit_bytes: number
+  retention_days: number
+}
+
+export interface GroupOption {
+  id: string
+  name: string
+  color: string
+  enabled: boolean
+  account_count: number
+  enabled_account_count: number
+}
+
+export interface ScheduleAccountOption {
+  id: string
+  name: string
+  email?: string | null
+  display_name: string
+  plan: string | null
+  enabled: boolean
+  group_ids: string[]
+}
+
+export interface PolicyAccountState {
+  account_id: string
+  account_name: string
+  currently_enabled: boolean
+  next_run_at_ms: number
+  last_run_at_ms?: number | null
+  last_decision?: CheckDecision | null
+  last_action_taken?: ActionTaken | null
+  last_log_id?: string | null
+  last_verdict?: string | null
+  last_top_model?: string | null
+  last_top_probability?: number | null
+  last_reason?: string | null
+  auto_disabled: boolean
+  auto_disabled_at_ms?: number | null
+}
+
+export interface SchedulePolicy {
+  id: string
+  name: string
+  enabled: boolean
+  target_type: TargetType
+  target_id: string
+  target_name: string
+  target_missing: boolean
+  method: Method
+  key_id: string
+  key_name: string
+  request_model: string
+  claimed_model: string
+  expected_model: string
+  tier: string
+  schedule: ScheduleConfig
+  cloned_from_policy_id?: string | null
+  cloned_from_policy_name?: string | null
+  clone_count?: number
+  created_at: number
+  updated_at: number
+  member_count: number
+  enabled_member_count: number
+  disabled_member_count: number
+  problem_count: number
+  next_run_at_ms?: number | null
+  accounts: PolicyAccountState[]
+}
+
+export interface ActiveCheckSummary {
+  policy_id: string
+  policy_name: string
+  account_id: string
+  account_name: string
+  method: Method
+  request_model: string
+  expected_model: string
+  started_at: number
+  attempts: number
+  valid_samples: number
+  planned: number
+}
+
+export interface ProblemAccount {
+  policy_id: string
+  policy_name: string
+  target_type: TargetType
+  group_id?: string | null
+  group_name?: string | null
+  account_id: string
+  account_name: string
+  currently_enabled: boolean
+  auto_disabled: boolean
+  auto_disabled_at_ms?: number | null
+  last_run_at_ms?: number | null
+  last_decision?: CheckDecision | null
+  last_action_taken?: ActionTaken | null
+  last_verdict?: string | null
+  last_top_model?: string | null
+  last_top_probability?: number | null
+  last_reason?: string | null
+  last_log_id?: string | null
+  method: Method
+  request_model: string
+  expected_model: string
+}
+
+export interface ScheduleOverview {
+  settings: { retention_days: number }
+  storage: StorageStats
+  groups: GroupOption[]
+  accounts: ScheduleAccountOption[]
+  keys: { id: string; name: string; enabled: boolean }[]
+  policies: SchedulePolicy[]
+  active_check: ActiveCheckSummary | null
+  problem_accounts: ProblemAccount[]
+}
+
+export interface CheckLogIndexEntry {
+  id: string
+  policy_id: string
+  policy_name: string
+  target_type: TargetType
+  group_id?: string | null
+  group_name?: string | null
+  account_id: string
+  account_name: string
+  method: Method
+  request_model: string
+  expected_model: string
+  tier: string
+  started_at: number
+  finished_at: number
+  decision: CheckDecision
+  decision_reason: string
+  action_taken: ActionTaken
+  disable_error?: string | null
+  top_model?: string | null
+  top_model_name?: string | null
+  top_probability?: number | null
+  verdict: string
+  valid_samples: number
+  planned_samples: number
+  attempts_count: number
+  failed_attempts: number
+  byte_size: number
+}
+
+export interface CheckLogPage {
+  items: CheckLogIndexEntry[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+}
+
+export interface CheckLogRecord {
+  id: string
+  policy_id: string
+  policy_name: string
+  target_type: TargetType
+  group_id?: string | null
+  group_name?: string | null
+  account_id: string
+  account_name: string
+  key_id: string
+  key_name: string
+  method: Method
+  request_model: string
+  claimed_model: string
+  expected_model: string
+  tier: string
+  baseline_version?: string | null
+  baseline_hash?: string | null
+  started_at: number
+  finished_at: number
+  decision: CheckDecision
+  decision_reason: string
+  action_taken: ActionTaken
+  disable_error?: string | null
+  top_model?: string | null
+  top_model_name?: string | null
+  top_probability?: number | null
+  verdict: string
+  valid_samples: number
+  planned_samples: number
+  attempts_count: number
+  failed_attempts: number
+  report: Report | null
+  attempts: Attempt[]
+}

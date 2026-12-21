@@ -10,8 +10,10 @@ import { accountDisplayName } from './accountDisplay'
 import { formatTime, methodText, runStatusText, tierText, verdict, tone, reasonText } from './presentation'
 import SourceUpdates from './SourceUpdates.vue'
 import AttemptTable from './AttemptTable.vue'
+import SchedulePanel from './SchedulePanel.vue'
 
 const preview = import.meta.env.DEV && new URLSearchParams(location.search).get('preview') === '1'
+const panel = ref<'schedules' | 'manual'>(new URLSearchParams(location.search).get('panel') === 'manual' ? 'manual' : 'schedules')
 const bootstrap = ref<Bootstrap | null>(null), history = ref<History[]>([]), run = ref<Run | null>(null)
 const loading = ref(true), error = ref(''), action = ref(false), connectionError = ref(''), modelsLoading = ref(false), starting = ref(false)
 const account = ref(''), key = ref(''), model = ref(''), claimed = ref(''), tier = ref('low'), models = ref<string[]>([])
@@ -146,9 +148,18 @@ onScopeDispose(() => { disposed=true; ++viewVersion; clearTimeout(pollTimer); do
   <main class="flex min-w-0 flex-col gap-5 font-sans text-z-text">
     <div v-if="preview" class="preview-note" role="note">独立模拟预览 · 不代表真实账号的检测结果</div>
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <p class="m-0 text-z-sm text-z-text-secondary">固定账号 · 原生代理链路 · 多方法行为指纹</p>
-      <ZIconButton aria-label="刷新账号和历史" :disabled="loading" @click="load"><RefreshCw class="size-4" /></ZIconButton>
+      <div class="flex flex-wrap items-center gap-3">
+        <ZSegmented
+          v-model="panel"
+          aria-label="功能面板切换"
+          :options="[{ value: 'schedules', label: '定时巡检' }, { value: 'manual', label: '手动检测' }]"
+        />
+        <p class="m-0 text-z-sm text-z-text-secondary">固定账号 · 原生代理链路 · 多方法行为指纹</p>
+      </div>
+      <ZIconButton v-if="panel === 'manual'" aria-label="刷新账号和历史" :disabled="loading" @click="load"><RefreshCw class="size-4" /></ZIconButton>
     </div>
+    <SchedulePanel v-if="panel === 'schedules'" :catalog="bootstrap?.catalog" />
+    <template v-else>
     <p v-if="connectionError" role="status" class="sample-error">{{ connectionError }}</p>
     <div v-if="error" class="error-panel" role="alert"><strong>操作未完成</strong><p>{{ error }}</p><ZButton size="small" @click="error=''; run ? openRun(run.id) : load()">重新读取状态</ZButton></div>
     <div class="setup-grid">
@@ -204,6 +215,7 @@ onScopeDispose(() => { disposed=true; ++viewVersion; clearTimeout(pollTimer); do
       <template #header><div class="flex flex-wrap justify-between gap-3"><div><h2>任务列表</h2><p class="subtitle">保留最近 16 条记录 · 报告沿用检测时的基线，不重新评分</p></div><ZTag class="self-start">{{ history.length }} 条</ZTag></div></template>
       <template #body><ZTable :columns="historyColumns" :data="history" :loading="loading" empty-text="还没有检测记录。选择账号，开始第一次检测。"><template #result="{row}"><ZTag :type="row.data_error ? 'warning' : tone(row.report,row.status)">{{ row.data_error ? '记录异常' : row.status === 'completed' || row.status === 'stopped' ? verdict(row.report,row.status) : runStatusText(row) }}</ZTag></template><template #actions="{row}"><ZIconButton :aria-label="`查看 ${row.account_name || row.account_id} 的检测报告`" :disabled="action" @click="openRun(row.id)"><ArrowRight class="size-4" /></ZIconButton></template></ZTable></template>
     </ZCard>
+    </template>
   </main>
   </ZConfigProvider>
 </template>

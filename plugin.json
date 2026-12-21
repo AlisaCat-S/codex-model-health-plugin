@@ -15,5 +15,13 @@
     "namespace":"runs", "schemaVersion":1,
     "schema":{"type":"object", "required":["id","slot","plan","attempts","status"], "properties":{"id":{"type":"string","maxLength":100},"slot":{"type":"integer","minimum":0,"maximum":15},"plan":{"type":"object"},"attempts":{"type":"array","maxItems":162},"status":{"enum":["ready","running","paused","completed","stopped"]}}},
     "maximumRecords":16, "maximumBytes":4194304, "maximumValueBytes":262144, "migratesFrom":[]
+  }, {
+    "namespace":"schedules", "schemaVersion":1,
+    "schema":{"type":"object", "required":["kind"], "properties":{"kind":{"enum":["settings","policy","active_check"]}}},
+    "maximumRecords":256, "maximumBytes":4194304, "maximumValueBytes":262144, "migratesFrom":[]
+  }, {
+    "namespace":"schedule_logs", "schemaVersion":1,
+    "schema":{"type":"object", "required":["kind"], "properties":{"kind":{"enum":["index_meta","index_shard","log"]}}},
+    "maximumRecords":10000, "maximumBytes":16777216, "maximumValueBytes":262144, "migratesFrom":[]
   }]
 }

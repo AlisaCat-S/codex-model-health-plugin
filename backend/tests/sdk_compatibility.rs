@@ -26,9 +26,13 @@ fn management_contract_preserves_the_host_floor_and_accepts_the_upgrade_target()
     ] {
         assert!(!range.matches(&version.parse().unwrap()), "{version}");
     }
-    assert_eq!(manifest.state.len(), 1);
+    assert_eq!(manifest.state.len(), 3);
     assert_eq!(manifest.state[0].namespace, "runs");
     assert_eq!(manifest.state[0].schema_version, 1);
+    assert_eq!(manifest.state[1].namespace, "schedules");
+    assert_eq!(manifest.state[1].schema_version, 1);
+    assert_eq!(manifest.state[2].namespace, "schedule_logs");
+    assert_eq!(manifest.state[2].schema_version, 1);
     assert_eq!(
         ResolvedCallBudgets::resolve(&Default::default())
             .unwrap()

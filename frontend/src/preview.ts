@@ -1,5 +1,5 @@
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
-import type { Catalog, DubiasReport, MethodCatalog, ModelTraceReport, Report, Run, History, UpstreamSource } from './api'
+import type { Catalog, CheckLogRecord, DubiasReport, MethodCatalog, ModelTraceReport, Report, Run, History, SchedulePolicy, UpstreamSource } from './api'
 import { accountDisplayName } from './accountDisplay'
 
 const params = new URLSearchParams(location.search)
@@ -50,6 +50,139 @@ export function installPreview() {
   document.body.style.background='var(--z-color-bg-layout)'
   document.body.style.padding='24px'
   const runs: Run[] = params.get('scenario') === 'empty' ? [] : [example('0-1')]
+  let retentionDays = 60
+  const previewAccountStates = [
+    { id: 'demo-a', name: 'OPENAI账号', email: 'primary@example.com', display_name: 'primary@example.com', plan: 'pro', enabled: true, group_ids: ['grp-monthly'] },
+    { id: 'demo-b', name: 'OPENAI账号', email: 'backup@example.com', display_name: 'backup@example.com', plan: 'plus', enabled: false, group_ids: ['grp-monthly'] },
+    { id: 'demo-c', name: '无邮箱账号', email: '   ', display_name: '无邮箱账号', plan: 'free', enabled: true, group_ids: ['grp-stable'] },
+  ]
+  const previewGroups = [
+    { id: 'grp-monthly', name: '月抛账号分组', color: '#FF8800FF', enabled: true },
+    { id: 'grp-stable', name: '主力账号分组', color: '#00AA88FF', enabled: true },
+  ]
+  const previewLogs: CheckLogRecord[] = params.get('scenario') === 'empty' ? [] : [
+    {
+      id: 'log-preview-1',
+      policy_id: 'pol-preview-1',
+      policy_name: '月抛账号分组定时巡检',
+      target_type: 'group',
+      group_id: 'grp-monthly',
+      group_name: '月抛账号分组',
+      account_id: 'demo-b',
+      account_name: 'backup@example.com',
+      key_id: 'demo-k',
+      key_name: '模型体检专用',
+      method: 'dubias',
+      request_model: 'gpt-6-astra',
+      claimed_model: 'unified',
+      expected_model: 'gpt-6-astra',
+      tier: 'fixed',
+      baseline_version: '2026-12-14',
+      baseline_hash: dubiasCatalog.hash,
+      started_at: Date.now() - 1800_000,
+      finished_at: Date.now() - 1785_000,
+      decision: 'degraded',
+      decision_reason: 'Dubias 判定输出不像语言模型回答（序列形态异常），不符合预期模型 gpt-6-astra；已在项目中自动禁用该账号，等待人工恢复',
+      action_taken: 'disabled',
+      disable_error: null,
+      top_model: null,
+      top_model_name: null,
+      top_probability: null,
+      verdict: '不像语言模型回答',
+      valid_samples: 3,
+      planned_samples: 3,
+      attempts_count: 3,
+      failed_attempts: 0,
+      report: dubiasReport(3, true),
+      attempts: [1, 2, 3].map(i => ({ job_id: `dubias-${i}`, status: 'ok', answer: '1, 2, 3, 4, 5, 6, 7…', answer_truncated: true, request_id: `preview-sched-${i}` })),
+    },
+    {
+      id: 'log-preview-2',
+      policy_id: 'pol-preview-1',
+      policy_name: '月抛账号分组定时巡检',
+      target_type: 'group',
+      group_id: 'grp-monthly',
+      group_name: '月抛账号分组',
+      account_id: 'demo-a',
+      account_name: 'primary@example.com',
+      key_id: 'demo-k',
+      key_name: '模型体检专用',
+      method: 'dubias',
+      request_model: 'gpt-6-astra',
+      claimed_model: 'unified',
+      expected_model: 'gpt-6-astra',
+      tier: 'fixed',
+      baseline_version: '2026-12-14',
+      baseline_hash: dubiasCatalog.hash,
+      started_at: Date.now() - 5400_000,
+      finished_at: Date.now() - 5380_000,
+      decision: 'pass',
+      decision_reason: 'Dubias 归因一致，第一候选为 gpt-6-astra/6.1-sol（91.0%）',
+      action_taken: 'none',
+      disable_error: null,
+      top_model: 'gpt-6-astra',
+      top_model_name: 'gpt-6-astra/6.1-sol',
+      top_probability: 0.91,
+      verdict: '更接近 gpt-6-astra/6.1-sol',
+      valid_samples: 3,
+      planned_samples: 3,
+      attempts_count: 3,
+      failed_attempts: 0,
+      report: dubiasReport(3, false),
+      attempts: [1, 2, 3].map(i => ({ job_id: `dubias-${i}`, status: 'ok', answer: '147, 23, 311, 88…', answer_truncated: true, request_id: `preview-ok-${i}` })),
+    },
+  ]
+  const previewPolicies: SchedulePolicy[] = params.get('scenario') === 'empty' ? [] : [
+    {
+      id: 'pol-preview-1',
+      name: '月抛账号分组定时巡检',
+      enabled: true,
+      target_type: 'group',
+      target_id: 'grp-monthly',
+      target_name: '月抛账号分组',
+      target_missing: false,
+      method: 'dubias',
+      key_id: 'demo-k',
+      key_name: '模型体检专用',
+      request_model: 'gpt-6-astra',
+      claimed_model: 'unified',
+      expected_model: 'gpt-6-astra',
+      tier: 'fixed',
+      schedule: { mode: 'window_interval', interval_min_hours: 4, interval_max_hours: 6, window_start_minute: 540, window_end_minute: 1380, timezone_offset_minutes: 480, jitter_minutes: 15 },
+      cloned_from_policy_id: null,
+      cloned_from_policy_name: null,
+      created_at: Date.now() - 86400_000,
+      updated_at: Date.now() - 1785_000,
+      member_count: 2,
+      enabled_member_count: 1,
+      disabled_member_count: 1,
+      problem_count: 1,
+      next_run_at_ms: Date.now() + 9731_000,
+      accounts: [
+        { account_id: 'demo-b', account_name: 'backup@example.com', currently_enabled: false, next_run_at_ms: Date.now() + 14823_000, last_run_at_ms: Date.now() - 1785_000, last_decision: 'degraded', last_action_taken: 'disabled', last_log_id: 'log-preview-1', last_verdict: '不像语言模型回答', last_top_model: null, last_top_probability: null, last_reason: 'Dubias 判定输出不像语言模型回答，已自动禁用', auto_disabled: true, auto_disabled_at_ms: Date.now() - 1785_000 },
+        { account_id: 'demo-a', account_name: 'primary@example.com', currently_enabled: true, next_run_at_ms: Date.now() + 9731_000, last_run_at_ms: Date.now() - 5380_000, last_decision: 'pass', last_action_taken: 'none', last_log_id: 'log-preview-2', last_verdict: '更接近 gpt-6-astra/6.1-sol', last_top_model: 'gpt-6-astra', last_top_probability: 0.91, last_reason: 'Dubias 归因一致', auto_disabled: false, auto_disabled_at_ms: null },
+      ],
+    },
+  ]
+  function previewStorage() {
+    const runsBytes = new TextEncoder().encode(JSON.stringify(runs)).length
+    const schedBytes = new TextEncoder().encode(JSON.stringify(previewPolicies)).length
+    const logsBytes = new TextEncoder().encode(JSON.stringify(previewLogs)).length
+    return { runs_bytes: runsBytes, runs_records: runs.length, runs_limit_bytes: 4194304, schedules_bytes: schedBytes, schedules_records: previewPolicies.length + 1, schedules_limit_bytes: 4194304, logs_bytes: logsBytes, logs_records: previewLogs.length, logs_limit_bytes: 16777216, total_bytes: runsBytes + schedBytes + logsBytes, total_records: runs.length + previewPolicies.length + previewLogs.length, total_limit_bytes: 25165824, retention_days: retentionDays }
+  }
+  function refreshPreviewPolicies() {
+    for (const p of previewPolicies) {
+      for (const a of p.accounts) {
+        const live = previewAccountStates.find(x => x.id === a.account_id)
+        a.currently_enabled = live?.enabled ?? false
+      }
+      p.member_count = p.accounts.length
+      p.enabled_member_count = p.accounts.filter(a => a.currently_enabled).length
+      p.disabled_member_count = p.accounts.filter(a => !a.currently_enabled).length
+      p.problem_count = p.accounts.filter(a => a.auto_disabled || a.last_decision === 'degraded' || a.last_action_taken === 'disable_failed').length
+      p.clone_count = previewPolicies.filter(other => other.cloned_from_policy_id === p.id).length
+    }
+  }
   let draining = false
   async function sample(r: Run) {
     const job = r.plan.jobs.find(j=>!r.attempts.some(a=>a.job_id===j.job_id)) ?? r.plan.jobs.find(j=>!r.attempts.some(a=>a.job_id===j.job_id && a.status==='ok'))
@@ -96,6 +229,133 @@ export function installPreview() {
       return respond({check:{method:source.method,status,checked_at:Date.now(),latest_commit:latest,ahead_by:status==='ahead'||status==='diverged'?2:0,behind_by:status==='behind'||status==='diverged'?1:0,compare_url:`${source.url}/compare/${source.bundled_commit}...${latest}`}})
     }
     if (input.path === 'api/models') return respond({models:['gpt-6-astra','gpt-5.6-sol']})
+    if (input.path === 'api/schedules/overview') {
+      refreshPreviewPolicies()
+      const groups = previewGroups.map(g => {
+        const members = previewAccountStates.filter(a => a.group_ids.includes(g.id))
+        return { ...g, account_count: members.length, enabled_account_count: members.filter(a => a.enabled).length }
+      })
+      const problem_accounts = previewPolicies.flatMap(p => p.accounts.filter(a => a.auto_disabled || a.last_decision === 'degraded' || a.last_action_taken === 'disable_failed').map(a => ({
+        policy_id: p.id, policy_name: p.name, target_type: p.target_type, group_id: p.target_type === 'group' ? p.target_id : null, group_name: p.target_type === 'group' ? p.target_name : null,
+        account_id: a.account_id, account_name: a.account_name, currently_enabled: a.currently_enabled, auto_disabled: a.auto_disabled, auto_disabled_at_ms: a.auto_disabled_at_ms,
+        last_run_at_ms: a.last_run_at_ms, last_decision: a.last_decision, last_action_taken: a.last_action_taken ?? null, last_verdict: a.last_verdict, last_top_model: a.last_top_model, last_top_probability: a.last_top_probability, last_reason: a.last_reason, last_log_id: a.last_log_id,
+        method: p.method, request_model: p.request_model, expected_model: p.expected_model,
+      })))
+      return respond({ settings: { retention_days: retentionDays }, storage: previewStorage(), groups, accounts: previewAccountStates, keys: [{ id: 'demo-k', name: '模型体检专用', enabled: true }], policies: previewPolicies, active_check: null, problem_accounts })
+    }
+    if (input.path === 'api/schedules/create' || input.path === 'api/schedules/update') {
+      const targetName = data.target_type === 'group' ? (previewGroups.find(g => g.id === data.target_id)?.name ?? data.target_id) : (previewAccountStates.find(a => a.id === data.target_id)?.display_name ?? data.target_id)
+      const members = data.target_type === 'group' ? previewAccountStates.filter(a => a.group_ids.includes(data.target_id)) : previewAccountStates.filter(a => a.id === data.target_id)
+      const now = Date.now()
+      const policy: SchedulePolicy = {
+        id: data.id || `pol-preview-${now}`, name: data.name, enabled: data.enabled ?? true, target_type: data.target_type, target_id: data.target_id, target_name: targetName, target_missing: false,
+        method: data.method, key_id: data.key_id, key_name: '模型体检专用', request_model: data.request_model, claimed_model: data.claimed_model || 'unified', expected_model: data.expected_model, tier: data.tier || 'fixed',
+        schedule: data.schedule, cloned_from_policy_id: null, cloned_from_policy_name: null, created_at: now, updated_at: now,
+        member_count: members.length, enabled_member_count: members.filter(m => m.enabled).length, disabled_member_count: members.filter(m => !m.enabled).length, problem_count: 0, next_run_at_ms: now + 371_000,
+        accounts: members.map((m, i) => ({ account_id: m.id, account_name: m.display_name, currently_enabled: m.enabled, next_run_at_ms: now + (120 + i * 73) * 1000, last_action_taken: null, auto_disabled: false })),
+      }
+      const idx = previewPolicies.findIndex(p => p.id === policy.id)
+      if (idx >= 0) previewPolicies[idx] = policy; else previewPolicies.unshift(policy)
+      return respond({ policy, storage: previewStorage() })
+    }
+    if (input.path === 'api/schedules/duplicate') {
+      const orig = previewPolicies.find(p => p.id === data.id)
+      if (!orig) return respond({ message: '模拟策略不存在' }, 404)
+      const now = Date.now()
+      const freshAccounts = orig.accounts.map((a, i) => ({
+        account_id: a.account_id,
+        account_name: a.account_name,
+        currently_enabled: a.currently_enabled,
+        next_run_at_ms: now + (120 + i * 73) * 1000,
+        last_run_at_ms: null,
+        last_decision: null,
+        last_action_taken: null,
+        last_log_id: null,
+        last_verdict: null,
+        last_top_model: null,
+        last_top_probability: null,
+        last_reason: null,
+        auto_disabled: false,
+        auto_disabled_at_ms: null,
+      }))
+      const cloned: SchedulePolicy = {
+        ...structuredClone(orig),
+        id: `pol-preview-${now}`,
+        name: data.name || `${orig.name}（副本）`,
+        cloned_from_policy_id: orig.id,
+        cloned_from_policy_name: orig.name,
+        clone_count: 0,
+        problem_count: 0,
+        created_at: now,
+        updated_at: now,
+        accounts: freshAccounts,
+      }
+      previewPolicies.unshift(cloned)
+      refreshPreviewPolicies()
+      return respond({ policy: cloned, storage: previewStorage() })
+    }
+    if (input.path === 'api/schedules/toggle') {
+      const p = previewPolicies.find(x => x.id === data.id)
+      if (!p) return respond({ message: '模拟策略不存在' }, 404)
+      p.enabled = !!data.enabled
+      return respond({ policy: p })
+    }
+    if (input.path === 'api/schedules/trigger') {
+      return respond({ triggered: 1, policy_id: data.id })
+    }
+    if (input.path === 'api/schedules/delete') {
+      const idx = previewPolicies.findIndex(p => p.id === data.id)
+      if (idx >= 0) previewPolicies.splice(idx, 1)
+      let removed = 0
+      for (let i = previewLogs.length - 1; i >= 0; i--) {
+        if (previewLogs[i]!.policy_id === data.id) { previewLogs.splice(i, 1); removed++ }
+      }
+      return respond({ deleted: true, policy_id: data.id, deleted_logs: removed, storage: previewStorage() })
+    }
+    if (input.path === 'api/schedules/settings') {
+      retentionDays = Number(data.retention_days) || 60
+      return respond({ retention_days: retentionDays, pruned_logs: 0, storage: previewStorage() })
+    }
+    if (input.path === 'api/schedules/logs') {
+      let allowedPolicyIds: Set<string> | null = null
+      if (data.policy_id) {
+        allowedPolicyIds = new Set([String(data.policy_id)])
+        if (data.include_clones) {
+          let grew = true
+          while (grew) {
+            grew = false
+            for (const p of previewPolicies) {
+              if (p.cloned_from_policy_id && allowedPolicyIds.has(p.cloned_from_policy_id) && !allowedPolicyIds.has(p.id)) {
+                allowedPolicyIds.add(p.id)
+                grew = true
+              }
+            }
+          }
+        }
+      }
+      const items = previewLogs
+        .filter(l => (!allowedPolicyIds || allowedPolicyIds.has(l.policy_id)) && (!data.group_id || l.group_id === data.group_id) && (!data.account_id || l.account_id === data.account_id) && (!data.decision || l.decision === data.decision) && (!data.only_disabled || l.action_taken === 'disabled' || l.action_taken === 'disable_failed'))
+        .map(l => ({ ...l, byte_size: new TextEncoder().encode(JSON.stringify(l)).length }))
+      return respond({ logs: { items, total: items.length, page: 1, page_size: 20, total_pages: 1 }, storage: previewStorage() })
+    }
+    if (input.path === 'api/schedules/logs/get') {
+      const log = previewLogs.find(l => l.id === data.id)
+      return log ? respond({ log }) : respond({ message: '模拟日志不存在' }, 404)
+    }
+    if (input.path === 'api/schedules/accounts/enable') {
+      const acct = previewAccountStates.find(a => a.id === data.account_id)
+      if (acct) acct.enabled = true
+      for (const p of previewPolicies) {
+        const st = p.accounts.find(a => a.account_id === data.account_id)
+        if (st) {
+          st.auto_disabled = false
+          st.auto_disabled_at_ms = null
+          st.currently_enabled = true
+          if (st.last_action_taken) st.last_action_taken = 'none'
+        }
+      }
+      return respond({ account_id: data.account_id, enabled: true })
+    }
     if (input.path === 'api/runs') return respond({runs:runs.map(summary)})
     if (input.path === 'api/runs/start') {
       const selected = methods.methods.find(m=>m.method===data.method)!

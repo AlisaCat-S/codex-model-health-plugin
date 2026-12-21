@@ -158,15 +158,29 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             assert params["client_key_id"] == "smoke-key" and params["protocol"] == "openai"
             return {"models": ["gpt-6-astra"]}, b""
         if method == "host.state.get":
-            assert params["namespace"] == "runs"
-            return {"record": host["state"].get(params["key"])}, b""
+            ns = params["namespace"]
+            assert ns in {"runs", "schedules", "schedule_logs"}
+            store = host["state"] if ns == "runs" else host.setdefault("extra_state", {}).setdefault(ns, {})
+            return {"record": store.get(params["key"])}, b""
         if method == "host.state.put":
-            assert params["namespace"] == "runs"
-            previous = host["state"].get(params["key"])
+            ns = params["namespace"]
+            assert ns in {"runs", "schedules", "schedule_logs"}
+            store = host["state"] if ns == "runs" else host.setdefault("extra_state", {}).setdefault(ns, {})
+            previous = store.get(params["key"])
             assert params["expected_version"] == (previous["version"] if previous else None)
             version = previous["version"] + 1 if previous else 1
-            host["state"][params["key"]] = {"value": params["value"], "version": version, "schema_version": 1}
+            store[params["key"]] = {"value": params["value"], "version": version, "schema_version": 1}
             return {"version": version}, b""
+        if method == "host.state.delete":
+            ns = params["namespace"]
+            assert ns in {"runs", "schedules", "schedule_logs"}
+            store = host["state"] if ns == "runs" else host.setdefault("extra_state", {}).setdefault(ns, {})
+            previous = store.get(params["key"])
+            if not previous:
+                return {"deleted": False}, b""
+            assert params["expected_version"] == previous["version"]
+            del store[params["key"]]
+            return {"deleted": True}, b""
         if method == "host.model.execute_stream":
             assert continuous or modeltrace or dubias, "bootstrap must not execute a model"
             assert params["account_id"] == "smoke-account" and params["client_key_id"] == "smoke-key"

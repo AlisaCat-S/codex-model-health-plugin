@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 pub const SLOTS: usize = 16;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Method {
     #[default]
@@ -14,7 +14,7 @@ pub enum Method {
     Dubias,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountIdentity {
     pub authentication_kind: String,
     pub upstream_user_id: Option<String>,

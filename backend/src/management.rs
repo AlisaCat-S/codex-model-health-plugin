@@ -1,7 +1,7 @@
 use crate::{
     Service,
     domain::{Method, Run, SLOTS, Status, slot_from_id},
-    host, invalid, now_ms, now_nanos, runner, updates,
+    host, invalid, now_ms, now_nanos, runner, schedule_api, updates,
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -22,6 +22,17 @@ pub fn registration() -> ManagementRegistration {
             ("POST", "api/runs/start"),
             ("POST", "api/runs/step"),
             ("POST", "api/runs/control"),
+            ("GET", "api/schedules/overview"),
+            ("POST", "api/schedules/create"),
+            ("POST", "api/schedules/update"),
+            ("POST", "api/schedules/duplicate"),
+            ("POST", "api/schedules/toggle"),
+            ("POST", "api/schedules/trigger"),
+            ("POST", "api/schedules/delete"),
+            ("POST", "api/schedules/settings"),
+            ("POST", "api/schedules/logs"),
+            ("POST", "api/schedules/logs/get"),
+            ("POST", "api/schedules/accounts/enable"),
         ]
         .into_iter()
         .map(|(method, path)| ManagementRoute {
@@ -87,7 +98,7 @@ fn input<T: serde::de::DeserializeOwned>(
 ) -> Result<T, PluginFault> {
     serde_json::from_slice(&call.payload).map_err(|_| invalid("请求参数格式错误"))
 }
-fn reply(value: Value) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+pub(crate) fn reply(value: Value) -> Result<TypedReply<ManagementResponse>, PluginFault> {
     reply_status(200, value)
 }
 fn reply_status(status: u16, value: Value) -> Result<TypedReply<ManagementResponse>, PluginFault> {
@@ -164,8 +175,11 @@ async fn dispatch(
     if !call.request.query.is_empty() || call.payload.len() > 8192 {
         return Err(invalid("管理请求大小或查询参数不符合接口"));
     }
-    if call.request.path.starts_with("api/runs") {
+    if call.request.path.starts_with("api/runs") || call.request.path.starts_with("api/schedules") {
         runner::initialize(service, &call.host).await?;
+    }
+    if call.request.path.starts_with("api/schedules") {
+        return schedule_api::dispatch(service, call).await;
     }
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/bootstrap") => {
@@ -489,7 +503,7 @@ pub(crate) fn excerpt(message: &str) -> String {
     message[..end].to_owned()
 }
 
-fn account_name_for_display(email: Option<&str>, name: &str) -> String {
+pub(crate) fn account_name_for_display(email: Option<&str>, name: &str) -> String {
     email
         .map(str::trim)
         .filter(|value| !value.is_empty())
