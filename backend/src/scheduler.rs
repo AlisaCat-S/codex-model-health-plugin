@@ -5,25 +5,104 @@ use crate::{
     now_ms,
     schedule::{
         AccountScheduleState, ActionTaken, ActiveScheduledCheck, CheckDecision, CheckLogRecord,
-        MAX_CONSECUTIVE_TRANSPORT_ERRORS, MonitorSettings, SchedulePolicy, TargetType,
-        compact_attempts_for_log, compute_next_run_at_ms, evaluate_scheduled_result,
-        next_random_u64, unique_id,
+        MAX_CONSECUTIVE_TRANSPORT_ERRORS, MAX_MAX_CONCURRENCY, MIN_MAX_CONCURRENCY,
+        MonitorSettings, SchedulePolicy, TargetType, compact_attempts_for_log,
+        compute_staggered_initial_runs, compute_staggered_next_run_at_ms,
+        evaluate_scheduled_result, extract_live_ranking, next_random_u64, random_inclusive,
+        unique_id,
     },
     schedule_store,
 };
 use gateway_plugin_sdk::{
-    PluginFault,
+    ErrorCode, PluginFault,
     call::{data::AccountFacts, host::AuthRuntimeAccount},
     client::HostClient,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 const SYNC_INTERVAL_MS: u64 = 60_000;
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub enum StepOutcome {
-    RanWork,
-    Idle { next_due_ms: Option<u64> },
+/// Polls concurrent scheduled-check futures strictly inside the parent `reconcile` future
+/// so RPC v7's cooperative Suspend/Resume protocol is never violated by detached tasks.
+pub struct ScheduledTaskSet {
+    tasks: Vec<Pin<Box<dyn Future<Output = (usize, Result<(), PluginFault>)> + Send + 'static>>>,
+}
+
+impl ScheduledTaskSet {
+    pub fn new() -> Self {
+        Self { tasks: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub fn push<F>(&mut self, fut: F)
+    where
+        F: Future<Output = (usize, Result<(), PluginFault>)> + Send + 'static,
+    {
+        self.tasks.push(Box::pin(fut));
+    }
+
+    pub async fn next(&mut self) -> Option<(usize, Result<(), PluginFault>)> {
+        if self.tasks.is_empty() {
+            return None;
+        }
+        poll_fn(|cx| {
+            let mut idx = 0;
+            while idx < self.tasks.len() {
+                match self.tasks[idx].as_mut().poll(cx) {
+                    Poll::Ready(out) => {
+                        let _ = self.tasks.swap_remove(idx);
+                        return Poll::Ready(Some(out));
+                    }
+                    Poll::Pending => idx += 1,
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    pub async fn poll_until_released(
+        &mut self,
+        still_holding: impl Fn() -> bool,
+    ) -> Option<(usize, Result<(), PluginFault>)> {
+        if self.tasks.is_empty() || !still_holding() {
+            return None;
+        }
+        poll_fn(|cx| {
+            let mut idx = 0;
+            while idx < self.tasks.len() {
+                match self.tasks[idx].as_mut().poll(cx) {
+                    Poll::Ready(out) => {
+                        let _ = self.tasks.swap_remove(idx);
+                        return Poll::Ready(Some(out));
+                    }
+                    Poll::Pending => idx += 1,
+                }
+            }
+            if !still_holding() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+pub struct DispatchOutcome {
+    pub spawned: usize,
+    pub next_due_ms: Option<u64>,
 }
 
 pub struct HostInventory {
@@ -104,6 +183,15 @@ pub fn group_member_ids(inventory: &HostInventory, group_id: &str) -> Vec<String
     members
 }
 
+fn peer_next_runs(policy: &SchedulePolicy, exclude_account_id: &str) -> Vec<u64> {
+    policy
+        .account_states
+        .iter()
+        .filter(|(aid, _)| aid.as_str() != exclude_account_id)
+        .map(|(_, st)| st.next_run_at_ms)
+        .collect()
+}
+
 /// Syncs dynamic group memberships, purges deleted accounts and their logs, and prunes expired logs
 /// in a single pass over stored policies, returning the fresh snapshot + schedules byte accounting.
 pub async fn sync_with_host(
@@ -142,11 +230,14 @@ pub async fn sync_with_host(
     })
     .await?;
 
-    if let Some((active, _, _)) = schedule_store::load_active_check(host).await?
-        && (!existing_ids.contains(&active.account_id)
-            || missing_account_policy_ids.contains(&active.policy_id))
+    for (slot, active, _, _) in
+        schedule_store::list_active_checks(host, MAX_MAX_CONCURRENCY as usize).await?
     {
-        let _ = schedule_store::clear_active_check(host).await?;
+        if !existing_ids.contains(&active.account_id)
+            || missing_account_policy_ids.contains(&active.policy_id)
+        {
+            let _ = schedule_store::clear_active_check_slot(host, slot).await?;
+        }
     }
 
     let accounts_by_id: BTreeMap<&str, &AuthRuntimeAccount> = inventory
@@ -208,36 +299,75 @@ pub async fn sync_with_host(
                     if policy.account_states.len() != before {
                         changed = true;
                     }
+                    let mut new_members: Vec<(String, String)> = Vec::new();
                     for aid in members {
                         let Some(acct) = accounts_by_id.get(aid.as_str()) else {
                             continue;
                         };
                         let display = account_name_for_display(acct.email.as_deref(), &acct.name);
-                        if let Some(state) = policy.account_states.get_mut(&aid) {
-                            if state.account_name != display {
-                                state.account_name = display;
-                                changed = true;
-                            }
-                            if acct.enabled && state.auto_disabled {
-                                // Admin manually re-enabled the account in host.
-                                state.auto_disabled = false;
-                                state.auto_disabled_at_ms = None;
-                                if state.last_action_taken == Some(ActionTaken::Disabled) {
-                                    state.last_action_taken = Some(ActionTaken::None);
+                        if policy.account_states.contains_key(&aid) {
+                            let peers = peer_next_runs(&policy, &aid);
+                            if let Some(state) = policy.account_states.get_mut(&aid) {
+                                if state.account_name != display {
+                                    state.account_name = display;
+                                    changed = true;
                                 }
-                                if state.next_run_at_ms <= now {
-                                    state.next_run_at_ms = compute_next_run_at_ms(
-                                        &policy.schedule,
-                                        now,
-                                        true,
-                                        &mut rng,
-                                    );
+                                if acct.enabled && state.auto_disabled {
+                                    // Admin manually re-enabled the account in host.
+                                    state.auto_disabled = false;
+                                    state.auto_disabled_at_ms = None;
+                                    if state.last_action_taken == Some(ActionTaken::Disabled) {
+                                        state.last_action_taken = Some(ActionTaken::None);
+                                    }
+                                    if state.next_run_at_ms <= now {
+                                        state.next_run_at_ms = compute_staggered_next_run_at_ms(
+                                            &policy.schedule,
+                                            now,
+                                            true,
+                                            &peers,
+                                            &mut rng,
+                                        );
+                                    }
+                                    changed = true;
                                 }
-                                changed = true;
                             }
                         } else {
-                            let next_run =
-                                compute_next_run_at_ms(&policy.schedule, now, true, &mut rng);
+                            new_members.push((aid, display));
+                        }
+                    }
+                    if !new_members.is_empty() {
+                        let scheduled_times = if policy.account_states.is_empty()
+                            && new_members.len() > 1
+                        {
+                            compute_staggered_initial_runs(
+                                &policy.schedule,
+                                now,
+                                new_members.len(),
+                                &mut rng,
+                            )
+                        } else {
+                            let mut peer_times: Vec<u64> = policy
+                                .account_states
+                                .values()
+                                .map(|s| s.next_run_at_ms)
+                                .collect();
+                            let mut times = Vec::with_capacity(new_members.len());
+                            for _ in 0..new_members.len() {
+                                let ts = compute_staggered_next_run_at_ms(
+                                    &policy.schedule,
+                                    now,
+                                    true,
+                                    &peer_times,
+                                    &mut rng,
+                                );
+                                peer_times.push(ts);
+                                times.push(ts);
+                            }
+                            times
+                        };
+                        for ((aid, display), next_run) in
+                            new_members.into_iter().zip(scheduled_times)
+                        {
                             policy.account_states.insert(
                                 aid.clone(),
                                 AccountScheduleState {
@@ -272,30 +402,40 @@ pub async fn sync_with_host(
                         policy.target_missing = false;
                         changed = true;
                     }
-                    if let Some(state) = policy.account_states.get_mut(&policy.target_id) {
-                        if state.account_name != display {
-                            state.account_name = display;
-                            changed = true;
-                        }
-                        if acct.enabled && state.auto_disabled {
-                            state.auto_disabled = false;
-                            state.auto_disabled_at_ms = None;
-                            if state.last_action_taken == Some(ActionTaken::Disabled) {
-                                state.last_action_taken = Some(ActionTaken::None);
+                    if policy.account_states.contains_key(&policy.target_id) {
+                        let peers = peer_next_runs(&policy, &policy.target_id);
+                        if let Some(state) = policy.account_states.get_mut(&policy.target_id) {
+                            if state.account_name != display {
+                                state.account_name = display;
+                                changed = true;
                             }
-                            if state.next_run_at_ms <= now {
-                                state.next_run_at_ms = compute_next_run_at_ms(
-                                    &policy.schedule,
-                                    now,
-                                    true,
-                                    &mut rng,
-                                );
+                            if acct.enabled && state.auto_disabled {
+                                state.auto_disabled = false;
+                                state.auto_disabled_at_ms = None;
+                                if state.last_action_taken == Some(ActionTaken::Disabled) {
+                                    state.last_action_taken = Some(ActionTaken::None);
+                                }
+                                if state.next_run_at_ms <= now {
+                                    state.next_run_at_ms = compute_staggered_next_run_at_ms(
+                                        &policy.schedule,
+                                        now,
+                                        true,
+                                        &peers,
+                                        &mut rng,
+                                    );
+                                }
+                                changed = true;
                             }
-                            changed = true;
                         }
                     } else {
-                        let next_run =
-                            compute_next_run_at_ms(&policy.schedule, now, true, &mut rng);
+                        let peers = peer_next_runs(&policy, &policy.target_id);
+                        let next_run = compute_staggered_next_run_at_ms(
+                            &policy.schedule,
+                            now,
+                            true,
+                            &peers,
+                            &mut rng,
+                        );
                         policy.account_states.insert(
                             policy.target_id.clone(),
                             AccountScheduleState {
@@ -345,116 +485,184 @@ pub async fn sync_with_host(
     })
 }
 
-/// Recovers any interrupted in-flight scheduled check after plugin/server restart.
+/// Recovers any interrupted in-flight scheduled checks across all concurrency slots
+/// after plugin/server restart.
 pub async fn recover_on_start(host: &HostClient) -> Result<(), PluginFault> {
-    let Some((mut check, _, _)) = schedule_store::load_active_check(host).await? else {
+    let active_checks =
+        schedule_store::list_active_checks(host, MAX_MAX_CONCURRENCY as usize).await?;
+    if active_checks.is_empty() {
         return Ok(());
-    };
-    if check.inflight.is_some() {
-        let _ = check.finish_attempt(json!({
-            "status": "error",
-            "error": "interrupted_unknown_result",
-            "answer": "",
-            "request_id": null
-        }));
     }
     let finished = now_ms();
     let retention = schedule_store::load_settings(host)
         .await?
         .map(|(s, _, _)| s.retention_days)
         .unwrap_or(crate::schedule::DEFAULT_RETENTION_DAYS);
-    let log_id = unique_id("log");
-    let valid = check
-        .attempts
-        .iter()
-        .filter(|a| a["status"] == "ok")
-        .count() as u64;
-    let failed = check
-        .attempts
-        .iter()
-        .filter(|a| a["status"] == "error")
-        .count() as u64;
-    let record = CheckLogRecord {
-        kind: "log".into(),
-        id: log_id.clone(),
-        policy_id: check.policy_id.clone(),
-        policy_name: check.policy_name.clone(),
-        target_type: check.target_type,
-        group_id: check.group_id.clone(),
-        group_name: check.group_name.clone(),
-        account_id: check.account_id.clone(),
-        account_name: check.account_name.clone(),
-        key_id: check.key_id.clone(),
-        key_name: check.key_name.clone(),
-        method: check.method,
-        request_model: check.request_model.clone(),
-        claimed_model: check.claimed_model.clone(),
-        expected_model: check.expected_model.clone(),
-        tier: check.tier.clone(),
-        baseline_version: check.plan["version"].as_str().map(str::to_owned),
-        baseline_hash: check.plan["hash"].as_str().map(str::to_owned),
-        started_at: check.started_at,
-        finished_at: finished,
-        decision: CheckDecision::Error,
-        decision_reason: "服务或插件重启导致本次定时检测中断，已安排下一次随机检测".into(),
-        action_taken: ActionTaken::None,
-        disable_error: None,
-        top_model: None,
-        top_model_name: None,
-        top_probability: None,
-        verdict: "检测中断".into(),
-        valid_samples: valid,
-        planned_samples: check.jobs().len() as u64,
-        attempts_count: check.attempts.len() as u64,
-        failed_attempts: failed,
-        report: Value::Null,
-        attempts: compact_attempts_for_log(&check.attempts),
-    };
-    let _ = schedule_store::append_log(host, &record, retention).await;
-    if let Some((mut policy, version, _)) =
-        schedule_store::load_policy(host, &check.policy_id).await?
-        && let Some(state) = policy.account_states.get_mut(&check.account_id)
-    {
-        let mut rng = next_random_u64;
-        state.last_run_at_ms = Some(finished);
-        state.last_decision = Some(CheckDecision::Error);
-        state.last_action_taken = Some(ActionTaken::None);
-        state.auto_disabled = false;
-        state.auto_disabled_at_ms = None;
-        state.last_log_id = Some(log_id);
-        state.last_verdict = Some("检测中断".into());
-        state.last_reason = Some(record.decision_reason);
-        state.next_run_at_ms = compute_next_run_at_ms(&policy.schedule, finished, false, &mut rng);
-        policy.updated_at = finished;
-        let _ = schedule_store::save_policy(host, &policy, Some(version)).await;
+
+    for (slot, mut check, _, _) in active_checks {
+        if check.inflight.is_some() {
+            let _ = check.finish_attempt(json!({
+                "status": "error",
+                "error": "interrupted_unknown_result",
+                "answer": "",
+                "request_id": null
+            }));
+        }
+        let log_id = unique_id("log");
+        let valid = check
+            .attempts
+            .iter()
+            .filter(|a| a["status"] == "ok")
+            .count() as u64;
+        let failed = check
+            .attempts
+            .iter()
+            .filter(|a| a["status"] == "error")
+            .count() as u64;
+        let record = CheckLogRecord {
+            kind: "log".into(),
+            id: log_id.clone(),
+            policy_id: check.policy_id.clone(),
+            policy_name: check.policy_name.clone(),
+            target_type: check.target_type,
+            group_id: check.group_id.clone(),
+            group_name: check.group_name.clone(),
+            account_id: check.account_id.clone(),
+            account_name: check.account_name.clone(),
+            key_id: check.key_id.clone(),
+            key_name: check.key_name.clone(),
+            method: check.method,
+            request_model: check.request_model.clone(),
+            claimed_model: check.claimed_model.clone(),
+            expected_model: check.expected_model.clone(),
+            tier: check.tier.clone(),
+            baseline_version: check.plan["version"].as_str().map(str::to_owned),
+            baseline_hash: check.plan["hash"].as_str().map(str::to_owned),
+            started_at: check.started_at,
+            finished_at: finished,
+            decision: CheckDecision::Error,
+            decision_reason: "服务或插件重启导致本次定时检测中断，已安排下一次随机检测".into(),
+            action_taken: ActionTaken::None,
+            disable_error: None,
+            top_model: None,
+            top_model_name: None,
+            top_probability: None,
+            verdict: "检测中断".into(),
+            valid_samples: valid,
+            planned_samples: check.jobs().len() as u64,
+            attempts_count: check.attempts.len() as u64,
+            failed_attempts: failed,
+            report: Value::Null,
+            attempts: compact_attempts_for_log(&check.attempts),
+        };
+        let _ = schedule_store::append_log(host, &record, retention).await;
+        if let Some((mut policy, version, _)) =
+            schedule_store::load_policy(host, &check.policy_id).await?
+            && policy.account_states.contains_key(&check.account_id)
+        {
+            let peers = peer_next_runs(&policy, &check.account_id);
+            let mut rng = next_random_u64;
+            let next_run = compute_staggered_next_run_at_ms(
+                &policy.schedule,
+                finished,
+                false,
+                &peers,
+                &mut rng,
+            );
+            if let Some(state) = policy.account_states.get_mut(&check.account_id) {
+                state.last_run_at_ms = Some(finished);
+                state.last_decision = Some(CheckDecision::Error);
+                state.last_action_taken = Some(ActionTaken::None);
+                state.auto_disabled = false;
+                state.auto_disabled_at_ms = None;
+                state.last_log_id = Some(log_id);
+                state.last_verdict = Some("检测中断".into());
+                state.last_reason = Some(record.decision_reason);
+                state.next_run_at_ms = next_run;
+            }
+            policy.updated_at = finished;
+            let _ = schedule_store::save_policy(host, &policy, Some(version)).await;
+        }
+        let _ = schedule_store::clear_active_check_slot(host, slot).await?;
     }
-    let _ = schedule_store::clear_active_check(host).await?;
     Ok(())
 }
 
-/// Runs one step of scheduled monitoring if any policy is configured and due.
-/// Caller must NOT hold `service.execution` or `service.state`.
-pub async fn step_if_due(
-    service: &Service,
+/// If a previous `reconcile` call in the same process was cancelled mid-question,
+/// mark any pending in-flight attempts as interrupted so slots can safely continue or finalize.
+pub async fn recover_in_process_inflight_checks(host: &HostClient) -> Result<(), PluginFault> {
+    let active_checks =
+        schedule_store::list_active_checks(host, MAX_MAX_CONCURRENCY as usize).await?;
+    for (slot, mut check, version, _) in active_checks {
+        if check.inflight.is_some() {
+            let _ = check.finish_attempt(json!({
+                "status": "error",
+                "error": "interrupted_unknown_result",
+                "answer": "",
+                "request_id": null
+            }));
+            check.consecutive_transport_errors += 1;
+            check.updated_at = now_ms();
+            let _ =
+                schedule_store::save_active_check_slot(host, slot, &check, Some(version)).await?;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_slot_task(
+    service: &Arc<Service>,
     host: &HostClient,
-) -> Result<StepOutcome, PluginFault> {
+    tasks: &mut ScheduledTaskSet,
+    slot: usize,
+    retention_days: u32,
+) {
+    let svc = Arc::clone(service);
+    let h = host.clone();
+    tasks.push(async move {
+        let res = tokio::time::timeout(
+            ATTEMPT_TIMEOUT,
+            advance_active_check_slot(&svc, &h, slot, retention_days),
+        )
+        .await;
+        let outcome = match res {
+            Ok(inner) => inner,
+            Err(_) => Err(PluginFault::new(
+                ErrorCode::Timeout,
+                "定时巡检单题执行达到 120 秒上限，等待状态恢复",
+            )),
+        };
+        (slot, outcome)
+    });
+}
+
+/// Dispatches ready active checks and launches at most ONE new due check per pass,
+/// enforcing `settings.max_concurrency` and the launch-stagger gate so concurrent
+/// accounts never start at the exact same moment.
+pub async fn dispatch_due_checks(
+    service: &Arc<Service>,
+    host: &HostClient,
+    tasks: &mut ScheduledTaskSet,
+) -> Result<DispatchOutcome, PluginFault> {
     // Fast path: if no schedules have ever been configured, do zero extra host RPC calls.
     let settings = {
         let _lock = service.state.lock().await;
         schedule_store::load_settings(host).await?
     };
     let Some((settings, _, _)) = settings else {
-        return Ok(StepOutcome::Idle { next_due_ms: None });
+        return Ok(DispatchOutcome {
+            spawned: 0,
+            next_due_ms: None,
+        });
     };
 
     // Periodic sync (prunes expired logs, purges deleted accounts, syncs dynamic groups).
     let should_sync = {
         let state = service.state.lock().await;
-        state.schedule_sync_dirty || now_ms().saturating_sub(state.last_schedule_sync_ms) >= SYNC_INTERVAL_MS
+        state.schedule_sync_dirty
+            || now_ms().saturating_sub(state.last_schedule_sync_ms) >= SYNC_INTERVAL_MS
     };
-    if should_sync
-        && let Ok(inventory) = fetch_host_inventory(host).await
-    {
+    if should_sync && let Ok(inventory) = fetch_host_inventory(host).await {
         let mut state = service.state.lock().await;
         if state.schedule_sync_dirty
             || now_ms().saturating_sub(state.last_schedule_sync_ms) >= SYNC_INTERVAL_MS
@@ -465,26 +673,49 @@ pub async fn step_if_due(
         }
     }
 
-    // 1. If there is an active scheduled check, advance it by one attempt.
-    let has_active = {
-        let _lock = service.state.lock().await;
-        schedule_store::load_active_check(host).await?.is_some()
+    let max_concurrency = settings
+        .max_concurrency
+        .clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY) as usize;
+    let mut spawned = 0usize;
+    let mut occupied_slots = BTreeSet::new();
+    let mut active_accounts = BTreeSet::new();
+
+    // Phase A: resume any persisted active checks that are not currently in flight.
+    let (has_capacity, launch_gate_ms) = {
+        let mut state = service.state.lock().await;
+        let scan_slots = max_concurrency.max(
+            state
+                .in_flight_scheduled_slots
+                .iter()
+                .next_back()
+                .map_or(0, |s| s + 1),
+        );
+        let list = schedule_store::list_active_checks(host, scan_slots).await?;
+        for (slot, check, _, _) in &list {
+            occupied_slots.insert(*slot);
+            active_accounts.insert(check.account_id.clone());
+            if !state.in_flight_scheduled_slots.contains(slot)
+                && state.in_flight_scheduled_slots.len() < max_concurrency
+            {
+                state.in_flight_scheduled_slots.insert(*slot);
+                spawn_slot_task(service, host, tasks, *slot, settings.retention_days);
+                spawned += 1;
+            }
+        }
+        (
+            state.in_flight_scheduled_slots.len() < max_concurrency,
+            state.next_scheduled_launch_allowed_ms,
+        )
     };
-    if has_active {
-        let Ok(_execution) = service.execution.try_acquire() else {
-            return Ok(StepOutcome::Idle {
-                next_due_ms: Some(now_ms() + 250),
-            });
-        };
-        advance_active_check(service, host, settings.retention_days).await?;
-        return Ok(StepOutcome::RanWork);
+
+    if !has_capacity || settings.policy_ids.is_empty() {
+        return Ok(DispatchOutcome {
+            spawned,
+            next_due_ms: None,
+        });
     }
 
-    // 2. Otherwise, check if any policy has a due account.
-    if settings.policy_ids.is_empty() {
-        return Ok(StepOutcome::Idle { next_due_ms: None });
-    }
-
+    // Phase B: launch at most ONE new due account, strictly gated by launch stagger.
     let now = now_ms();
     let (due_candidates, earliest_future) = {
         let _lock = service.state.lock().await;
@@ -496,6 +727,9 @@ pub async fn step_if_due(
                 continue;
             }
             for (aid, state) in &policy.account_states {
+                if active_accounts.contains(aid) {
+                    continue;
+                }
                 if state.next_run_at_ms <= now {
                     due.push((state.next_run_at_ms, policy.id.clone(), aid.clone()));
                 } else {
@@ -511,25 +745,29 @@ pub async fn step_if_due(
     };
 
     if due_candidates.is_empty() {
-        return Ok(StepOutcome::Idle {
+        return Ok(DispatchOutcome {
+            spawned,
             next_due_ms: earliest_future,
         });
     }
 
-    // Acquire execution permit before starting a new scheduled check.
-    let Ok(_execution) = service.execution.try_acquire() else {
-        return Ok(StepOutcome::Idle {
-            next_due_ms: Some(now_ms() + 250),
+    if now < launch_gate_ms {
+        let wake_at = earliest_future.map_or(launch_gate_ms, |f| f.min(launch_gate_ms));
+        return Ok(DispatchOutcome {
+            spawned,
+            next_due_ms: Some(wake_at),
         });
-    };
+    }
 
     let Ok(inventory) = fetch_host_inventory(host).await else {
-        return Ok(StepOutcome::Idle {
+        return Ok(DispatchOutcome {
+            spawned,
             next_due_ms: Some(now_ms() + 30_000),
         });
     };
     let Ok(keys) = host::keys(host).await else {
-        return Ok(StepOutcome::Idle {
+        return Ok(DispatchOutcome {
+            spawned,
             next_due_ms: Some(now_ms() + 30_000),
         });
     };
@@ -541,8 +779,15 @@ pub async fn step_if_due(
     let keys_by_id: BTreeMap<&str, &gateway_plugin_sdk::call::host::ClientKey> =
         keys.iter().map(|k| (k.id.as_str(), k)).collect();
 
-    for (_, policy_id, account_id) in due_candidates {
-        let _lock = service.state.lock().await;
+    let total_due = due_candidates.len();
+    for (idx, (_, policy_id, account_id)) in due_candidates.into_iter().enumerate() {
+        let mut state = service.state.lock().await;
+        if state.in_flight_scheduled_slots.len() >= max_concurrency {
+            break;
+        }
+        if active_accounts.contains(&account_id) {
+            continue;
+        }
         let Some((mut policy, policy_version, _)) =
             schedule_store::load_policy(host, &policy_id).await?
         else {
@@ -557,11 +802,16 @@ pub async fn step_if_due(
 
         // Always skip disabled accounts on scheduled checks without touching them!
         if !acct.enabled {
-            if let Some(state) = policy.account_states.get_mut(&account_id) {
+            if policy.account_states.contains_key(&account_id) {
+                let peers = peer_next_runs(&policy, &account_id);
+                let ts = now_ms();
                 let mut rng = next_random_u64;
-                state.next_run_at_ms =
-                    compute_next_run_at_ms(&policy.schedule, now_ms(), false, &mut rng);
-                policy.updated_at = now_ms();
+                let next_run =
+                    compute_staggered_next_run_at_ms(&policy.schedule, ts, false, &peers, &mut rng);
+                if let Some(st) = policy.account_states.get_mut(&account_id) {
+                    st.next_run_at_ms = next_run;
+                }
+                policy.updated_at = ts;
                 let _ = schedule_store::save_policy(host, &policy, Some(policy_version)).await;
             }
             continue;
@@ -611,6 +861,12 @@ pub async fn step_if_due(
             .await?;
             continue;
         }
+
+        let Some(free_slot) = (0..max_concurrency)
+            .find(|s| !occupied_slots.contains(s) && !state.in_flight_scheduled_slots.contains(s))
+        else {
+            break;
+        };
 
         let plan = match service
             .engine
@@ -668,12 +924,35 @@ pub async fn step_if_due(
             started_at: started,
             updated_at: started,
             manual_trigger: false,
+            live_ranking: None,
         };
-        schedule_store::save_active_check(host, &check, None).await?;
-        return Ok(StepOutcome::RanWork);
+        schedule_store::save_active_check_slot(host, free_slot, &check, None).await?;
+        let mut rng = next_random_u64;
+        let stagger_ms = random_inclusive(
+            &mut rng,
+            service.launch_stagger_ms.0,
+            service.launch_stagger_ms.1,
+        );
+        let next_gate = now_ms().saturating_add(stagger_ms);
+        state.next_scheduled_launch_allowed_ms = next_gate;
+        state.in_flight_scheduled_slots.insert(free_slot);
+        spawn_slot_task(service, host, tasks, free_slot, settings.retention_days);
+        spawned += 1;
+
+        let more_due = idx + 1 < total_due;
+        let wake_at = if more_due && state.in_flight_scheduled_slots.len() < max_concurrency {
+            Some(earliest_future.map_or(next_gate, |f| f.min(next_gate)))
+        } else {
+            earliest_future
+        };
+        return Ok(DispatchOutcome {
+            spawned,
+            next_due_ms: wake_at,
+        });
     }
 
-    Ok(StepOutcome::Idle {
+    Ok(DispatchOutcome {
+        spawned,
         next_due_ms: earliest_future,
     })
 }
@@ -727,45 +1006,53 @@ async fn record_precheck_error(
         attempts: Vec::new(),
     };
     let _ = schedule_store::append_log(host, &record, retention_days).await;
-    if let Some(state) = policy.account_states.get_mut(account_id) {
+    if policy.account_states.contains_key(account_id) {
+        let peers = peer_next_runs(policy, account_id);
         let mut rng = next_random_u64;
-        state.last_run_at_ms = Some(finished);
-        state.last_decision = Some(CheckDecision::Error);
-        state.last_action_taken = Some(ActionTaken::None);
-        state.auto_disabled = false;
-        state.auto_disabled_at_ms = None;
-        state.last_log_id = Some(log_id);
-        state.last_verdict = Some("执行异常".into());
-        state.last_reason = Some(reason.to_owned());
-        state.next_run_at_ms = compute_next_run_at_ms(&policy.schedule, finished, false, &mut rng);
+        let next_run =
+            compute_staggered_next_run_at_ms(&policy.schedule, finished, false, &peers, &mut rng);
+        if let Some(state) = policy.account_states.get_mut(account_id) {
+            state.last_run_at_ms = Some(finished);
+            state.last_decision = Some(CheckDecision::Error);
+            state.last_action_taken = Some(ActionTaken::None);
+            state.auto_disabled = false;
+            state.auto_disabled_at_ms = None;
+            state.last_log_id = Some(log_id);
+            state.last_verdict = Some("执行异常".into());
+            state.last_reason = Some(reason.to_owned());
+            state.next_run_at_ms = next_run;
+        }
     }
     policy.updated_at = finished;
     let _ = schedule_store::save_policy(host, policy, Some(policy_version)).await;
     Ok(())
 }
 
-async fn advance_active_check(
+pub async fn advance_active_check_slot(
     service: &Service,
     host: &HostClient,
+    slot: usize,
     retention_days: u32,
 ) -> Result<(), PluginFault> {
     let prepared = {
-        let _lock = service.state.lock().await;
-        let Some((mut check, version, _)) = schedule_store::load_active_check(host).await? else {
+        let _lock = service.lock_state_for_scheduled().await;
+        let Some((mut check, version, _)) =
+            schedule_store::load_active_check_slot(host, slot).await?
+        else {
             return Ok(());
         };
         let Some((policy, _, _)) = schedule_store::load_policy(host, &check.policy_id).await?
         else {
-            let _ = schedule_store::clear_active_check(host).await?;
+            let _ = schedule_store::clear_active_check_slot(host, slot).await?;
             return Ok(());
         };
         if !policy.enabled && !check.manual_trigger {
-            let _ = schedule_store::clear_active_check(host).await?;
+            let _ = schedule_store::clear_active_check_slot(host, slot).await?;
             return Ok(());
         }
         let Some(job) = check.next_job() else {
             drop(_lock);
-            return finalize_active_check(service, host, check, retention_days).await;
+            return finalize_active_check_slot(service, host, slot, check, retention_days).await;
         };
 
         if let Err(error) = host::validate_runtime_account(
@@ -785,13 +1072,12 @@ async fn advance_active_check(
                 retention_days,
             )
             .await;
-            let _ = schedule_store::clear_active_check(host).await?;
+            let _ = schedule_store::clear_active_check_slot(host, slot).await?;
             return Ok(());
         }
 
         let body = match service
-            .engine
-            .query(json!({"op": "payload", "plan": check.plan, "job_id": job}))
+            .query_engine_for_scheduled(json!({"op": "payload", "plan": check.plan, "job_id": job}))
             .await
         {
             Ok(body) => body,
@@ -803,14 +1089,15 @@ async fn advance_active_check(
                     retention_days,
                 )
                 .await;
-                let _ = schedule_store::clear_active_check(host).await?;
+                let _ = schedule_store::clear_active_check_slot(host, slot).await?;
                 return Ok(());
             }
         };
 
         check.reserve(&job)?;
         check.updated_at = now_ms();
-        let next_ver = schedule_store::save_active_check(host, &check, Some(version)).await?;
+        let next_ver =
+            schedule_store::save_active_check_slot(host, slot, &check, Some(version)).await?;
         (check, next_ver, job, body)
     };
 
@@ -827,8 +1114,9 @@ async fn advance_active_check(
     .await
     {
         Ok((request_id, sse)) => match service
-            .engine
-            .query(json!({"op": "evaluate", "plan": snapshot.plan, "job_id": job, "sse": sse}))
+            .query_engine_for_scheduled(
+                json!({"op": "evaluate", "plan": snapshot.plan, "job_id": job, "sse": sse}),
+            )
             .await
         {
             Ok(mut sample) => {
@@ -854,8 +1142,10 @@ async fn advance_active_check(
     };
 
     let (latest, version, done) = {
-        let _lock = service.state.lock().await;
-        let Some((mut latest, version, _)) = schedule_store::load_active_check(host).await? else {
+        let _lock = service.lock_state_for_scheduled().await;
+        let Some((mut latest, version, _)) =
+            schedule_store::load_active_check_slot(host, slot).await?
+        else {
             return Ok(());
         };
         if latest.policy_id != snapshot.policy_id || latest.account_id != snapshot.account_id {
@@ -872,7 +1162,22 @@ async fn advance_active_check(
         let done = latest.next_job().is_none()
             || latest.consecutive_transport_errors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS;
         if !done {
-            let next_ver = schedule_store::save_active_check(host, &latest, Some(version)).await?;
+            let valid_count = latest
+                .attempts
+                .iter()
+                .filter(|a| a["status"] == "ok")
+                .count();
+            if valid_count > 0
+                && let Ok(report) = service
+                    .query_engine_for_scheduled(
+                        json!({"op": "score", "plan": latest.plan, "results": latest.attempts}),
+                    )
+                    .await
+            {
+                latest.live_ranking = Some(extract_live_ranking(latest.method, &report, valid_count));
+            }
+            let next_ver =
+                schedule_store::save_active_check_slot(host, slot, &latest, Some(version)).await?;
             (latest, next_ver, false)
         } else {
             (latest, version, true)
@@ -881,7 +1186,7 @@ async fn advance_active_check(
 
     if done {
         let _ = version;
-        finalize_active_check(service, host, latest, retention_days).await?;
+        finalize_active_check_slot(service, host, slot, latest, retention_days).await?;
     }
     Ok(())
 }
@@ -943,27 +1248,33 @@ async fn finalize_aborted_check(
     let _ = schedule_store::append_log(host, &record, retention_days).await;
     if let Some((mut policy, version, _)) =
         schedule_store::load_policy(host, &check.policy_id).await?
-        && let Some(state) = policy.account_states.get_mut(&check.account_id)
+        && policy.account_states.contains_key(&check.account_id)
     {
+        let peers = peer_next_runs(&policy, &check.account_id);
         let mut rng = next_random_u64;
-        state.last_run_at_ms = Some(finished);
-        state.last_decision = Some(CheckDecision::Error);
-        state.last_action_taken = Some(ActionTaken::None);
-        state.auto_disabled = false;
-        state.auto_disabled_at_ms = None;
-        state.last_log_id = Some(log_id);
-        state.last_verdict = Some("执行中止".into());
-        state.last_reason = Some(reason.to_owned());
-        state.next_run_at_ms = compute_next_run_at_ms(&policy.schedule, finished, false, &mut rng);
+        let next_run =
+            compute_staggered_next_run_at_ms(&policy.schedule, finished, false, &peers, &mut rng);
+        if let Some(state) = policy.account_states.get_mut(&check.account_id) {
+            state.last_run_at_ms = Some(finished);
+            state.last_decision = Some(CheckDecision::Error);
+            state.last_action_taken = Some(ActionTaken::None);
+            state.auto_disabled = false;
+            state.auto_disabled_at_ms = None;
+            state.last_log_id = Some(log_id);
+            state.last_verdict = Some("执行中止".into());
+            state.last_reason = Some(reason.to_owned());
+            state.next_run_at_ms = next_run;
+        }
         policy.updated_at = finished;
         let _ = schedule_store::save_policy(host, &policy, Some(version)).await;
     }
     Ok(())
 }
 
-async fn finalize_active_check(
+async fn finalize_active_check_slot(
     service: &Service,
     host: &HostClient,
+    slot: usize,
     check: ActiveScheduledCheck,
     retention_days: u32,
 ) -> Result<(), PluginFault> {
@@ -988,8 +1299,9 @@ async fn finalize_active_check(
         )
     } else {
         let scored = service
-            .engine
-            .query(json!({"op": "score", "plan": check.plan, "results": check.attempts}))
+            .query_engine_for_scheduled(
+                json!({"op": "score", "plan": check.plan, "results": check.attempts}),
+            )
             .await;
         match scored {
             Ok(report) => {
@@ -1013,14 +1325,14 @@ async fn finalize_active_check(
     // Confirm policy still exists (and was not paused/deleted while scoring) before applying
     // any host-level auto-disable side effect.
     let policy_still_active = {
-        let _lock = service.state.lock().await;
+        let _lock = service.lock_state_for_scheduled().await;
         schedule_store::load_policy(host, &check.policy_id)
             .await?
             .is_some_and(|(p, _, _)| p.enabled || check.manual_trigger)
     };
     if !policy_still_active {
-        let _lock = service.state.lock().await;
-        let _ = schedule_store::clear_active_check(host).await?;
+        let _lock = service.lock_state_for_scheduled().await;
+        let _ = schedule_store::clear_active_check_slot(host, slot).await?;
         return Ok(());
     }
 
@@ -1093,14 +1405,16 @@ async fn finalize_active_check(
         attempts: compact_attempts_for_log(&check.attempts),
     };
 
-    let _lock = service.state.lock().await;
+    let _lock = service.lock_state_for_scheduled().await;
     // Policy might have been deleted while the final question was in flight.
     if let Some((mut policy, version, _)) =
         schedule_store::load_policy(host, &check.policy_id).await?
     {
         schedule_store::append_log(host, &record, retention_days).await?;
+        let peers = peer_next_runs(&policy, &check.account_id);
         let mut rng = next_random_u64;
-        let next_run = compute_next_run_at_ms(&policy.schedule, finished, false, &mut rng);
+        let next_run =
+            compute_staggered_next_run_at_ms(&policy.schedule, finished, false, &peers, &mut rng);
         if let Some(entry) = policy.account_states.get_mut(&check.account_id) {
             entry.account_name = check.account_name.clone();
             entry.last_run_at_ms = Some(finished);
@@ -1123,6 +1437,6 @@ async fn finalize_active_check(
             schedule_store::save_policy(host, &policy, Some(version)).await?;
         }
     }
-    let _ = schedule_store::clear_active_check(host).await?;
+    let _ = schedule_store::clear_active_check_slot(host, slot).await?;
     Ok(())
 }

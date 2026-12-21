@@ -3,7 +3,7 @@ use crate::{
     host, invalid, now_ms,
     schedule::{
         ActiveScheduledCheck, CheckDecision, CheckLogIndexEntry, CheckLogRecord,
-        DEFAULT_RETENTION_DAYS, MonitorSettings, SchedulePolicy,
+        DEFAULT_RETENTION_DAYS, MAX_MAX_CONCURRENCY, MonitorSettings, SchedulePolicy,
     },
 };
 use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
@@ -206,24 +206,48 @@ pub async fn list_policies_with_bytes(
     Ok((settings, settings_version, settings_bytes, policies))
 }
 
-pub async fn load_active_check(
-    host: &HostClient,
-) -> Result<Option<(ActiveScheduledCheck, u64, usize)>, PluginFault> {
-    host::state_get(host, SCHEDULES_NS, ACTIVE_CHECK_KEY).await
+pub fn active_check_key(slot: usize) -> String {
+    if slot == 0 {
+        ACTIVE_CHECK_KEY.into()
+    } else {
+        format!("{ACTIVE_CHECK_KEY}-{slot}")
+    }
 }
 
-pub async fn save_active_check(
+pub async fn load_active_check_slot(
     host: &HostClient,
+    slot: usize,
+) -> Result<Option<(ActiveScheduledCheck, u64, usize)>, PluginFault> {
+    host::state_get(host, SCHEDULES_NS, &active_check_key(slot)).await
+}
+
+pub async fn save_active_check_slot(
+    host: &HostClient,
+    slot: usize,
     check: &ActiveScheduledCheck,
     version: Option<u64>,
 ) -> Result<u64, PluginFault> {
     let (next_ver, _) =
-        host::state_put(host, SCHEDULES_NS, ACTIVE_CHECK_KEY, check, version).await?;
+        host::state_put(host, SCHEDULES_NS, &active_check_key(slot), check, version).await?;
     Ok(next_ver)
 }
 
-pub async fn clear_active_check(host: &HostClient) -> Result<bool, PluginFault> {
-    delete_if_exists(host, SCHEDULES_NS, ACTIVE_CHECK_KEY).await
+pub async fn clear_active_check_slot(host: &HostClient, slot: usize) -> Result<bool, PluginFault> {
+    delete_if_exists(host, SCHEDULES_NS, &active_check_key(slot)).await
+}
+
+pub async fn list_active_checks(
+    host: &HostClient,
+    slot_count: usize,
+) -> Result<Vec<(usize, ActiveScheduledCheck, u64, usize)>, PluginFault> {
+    let limit = slot_count.clamp(1, MAX_MAX_CONCURRENCY as usize);
+    let mut active = Vec::new();
+    for slot in 0..limit {
+        if let Some((check, version, bytes)) = load_active_check_slot(host, slot).await? {
+            active.push((slot, check, version, bytes));
+        }
+    }
+    Ok(active)
 }
 
 async fn load_index_meta(
@@ -541,10 +565,12 @@ pub async fn delete_policy_and_logs(
     settings.updated_at = now_ms();
     save_settings(host, &settings, settings_version).await?;
     let _ = delete_if_exists(host, SCHEDULES_NS, &policy_key(policy_id)).await?;
-    if let Some((active, version, _)) = load_active_check(host).await?
-        && active.policy_id == policy_id
-    {
-        let _ = host::state_delete(host, SCHEDULES_NS, ACTIVE_CHECK_KEY, version).await?;
+    for slot in 0..MAX_MAX_CONCURRENCY as usize {
+        if let Some((active, version, _)) = load_active_check_slot(host, slot).await?
+            && active.policy_id == policy_id
+        {
+            let _ = host::state_delete(host, SCHEDULES_NS, &active_check_key(slot), version).await?;
+        }
     }
     remove_logs_matching(host, |entry| entry.policy_id == policy_id).await
 }
@@ -566,9 +592,13 @@ pub async fn storage_stats(host: &HostClient) -> Result<StorageStats, PluginFaul
             }
         }
     }
-    if let Some(abytes) = host::read_raw_bytes(host, SCHEDULES_NS, ACTIVE_CHECK_KEY).await? {
-        schedules_bytes += abytes as u64;
-        schedules_records += 1;
+    for slot in 0..MAX_MAX_CONCURRENCY as usize {
+        if let Some(abytes) =
+            host::read_raw_bytes(host, SCHEDULES_NS, &active_check_key(slot)).await?
+        {
+            schedules_bytes += abytes as u64;
+            schedules_records += 1;
+        }
     }
     storage_stats_with_schedules(host, retention_days, schedules_bytes, schedules_records).await
 }

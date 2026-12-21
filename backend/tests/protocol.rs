@@ -35,6 +35,14 @@ impl Drop for Peer {
 }
 impl Peer {
     async fn new() -> Self {
+        Self::new_inner(None).await
+    }
+
+    async fn with_launch_stagger(stagger_ms: (u64, u64)) -> Self {
+        Self::new_inner(Some(stagger_ms)).await
+    }
+
+    async fn new_inner(stagger_ms: Option<(u64, u64)>) -> Self {
         #[cfg(feature = "bundled-engine")]
         let engine = codex_model_health_plugin::engine::Engine::bundled().unwrap();
         #[cfg(not(feature = "bundled-engine"))]
@@ -78,10 +86,28 @@ impl Peer {
                 };
             codex_model_health_plugin::engine::Engine::command(command)
         };
-        Self::with_engine(engine).await
+        if let Some(stagger) = stagger_ms {
+            Self::with_engine_and_stagger(engine, stagger).await
+        } else {
+            Self::with_engine(engine).await
+        }
     }
 
     async fn with_engine(engine: codex_model_health_plugin::engine::Engine) -> Self {
+        Self::with_engine_and_stagger(
+            engine,
+            (
+                codex_model_health_plugin::schedule::DEFAULT_LAUNCH_STAGGER_MIN_MS,
+                codex_model_health_plugin::schedule::DEFAULT_LAUNCH_STAGGER_MAX_MS,
+            ),
+        )
+        .await
+    }
+
+    async fn with_engine_and_stagger(
+        engine: codex_model_health_plugin::engine::Engine,
+        stagger_ms: (u64, u64),
+    ) -> Self {
         let (host, transport) = tokio::io::duplex(2 * 1024 * 1024);
         let (reader, writer) = tokio::io::split(transport);
         let task = tokio::spawn(async move {
@@ -92,7 +118,7 @@ impl Peer {
                 .set_call_budgets(codex_model_health_plugin::call_budgets())
                 .unwrap();
             session
-                .run(codex_model_health_plugin::plugin(engine).unwrap())
+                .run(codex_model_health_plugin::plugin_with_launch_stagger(engine, stagger_ms).unwrap())
                 .await
                 .unwrap();
         });
@@ -357,6 +383,11 @@ struct Host {
     model_events: Option<VecDeque<ExecutionEvent>>,
     model_read_reply: Option<(Value, Vec<u8>)>,
     model_open: bool,
+    allow_concurrent_streams: bool,
+    stream_extra_chunks: usize,
+    open_streams: BTreeMap<String, VecDeque<ExecutionEvent>>,
+    peak_concurrent_streams: usize,
+    first_execution_at_ms: BTreeMap<String, u64>,
     end_with_last: bool,
     callbacks: Vec<String>,
     http: VecDeque<(u16, Vec<u8>)>,
@@ -733,28 +764,83 @@ impl Host {
                 let has_pending_scheduled = self
                     .extra_state
                     .get("schedules")
-                    .and_then(|m| m.get("active-check"))
-                    .is_some_and(|(v, _)| {
-                        v["inflight"].is_string()
-                            && v["attempts"].as_array().unwrap().last().unwrap()["status"]
-                                == "pending"
+                    .is_some_and(|m| {
+                        m.iter().any(|(k, (v, _))| {
+                            k.starts_with("active-check")
+                                && v["inflight"].is_string()
+                                && v["attempts"]
+                                    .as_array()
+                                    .and_then(|arr| arr.last())
+                                    .is_some_and(|last| last["status"] == "pending")
+                        })
                     });
                 assert!(has_pending_run || has_pending_scheduled);
-                assert!(!self.model_open, "previous model stream was not released");
-                self.current_execution_account = params["account_id"].as_str().map(str::to_owned);
+                let aid = params["account_id"].as_str().unwrap_or("").to_owned();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                self.first_execution_at_ms.entry(aid.clone()).or_insert(now);
+                self.current_execution_account = Some(aid.clone());
                 self.executions.push(params);
                 let body: Value = serde_json::from_slice(&payload).unwrap();
                 assert_eq!(body["stream"], true);
                 assert_eq!(body["store"], false);
                 assert!(body["tools"].is_null());
-                self.bodies.push(body);
+                self.bodies.push(body.clone());
                 if let Some(error) = self.execute_error.take() {
                     return Err(error);
                 }
-                self.model_open = true;
-                metadata(
-                    json!({"request_id":format!("request-{}",self.executions.len()),"stream":"stream-one"}),
-                )
+                if self.allow_concurrent_streams {
+                    let stream_id = format!("stream-{}", self.executions.len());
+                    let prompt = body["input"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_lowercase();
+                    let answer = if let Some(queued) = self
+                        .account_answer_queues
+                        .get_mut(&aid)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        queued
+                    } else if let Some(override_answer) = self.account_answer_overrides.get(&aid) {
+                        override_answer.clone()
+                    } else if let Some(override_answer) = &self.answer_override {
+                        override_answer.clone()
+                    } else if self.numeric_answer {
+                        (0..332)
+                            .map(|i| (1 + (i * 37 + 13) % 355).to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else if prompt.contains("bird") {
+                        "robin".into()
+                    } else if prompt.contains("country") {
+                        "canada".into()
+                    } else {
+                        "3".into()
+                    };
+                    let data = json!({"type":"response.completed","response":{"id":"response-one","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}],"usage":{"input_tokens":10,"output_tokens":1}}});
+                    let mut events: VecDeque<ExecutionEvent> = (0..self.stream_extra_chunks)
+                        .map(|_| wire(json_wire(json!({"type":"response.in_progress"}))))
+                        .collect();
+                    events.push_back(wire(json_wire(data)));
+                    self.open_streams.insert(stream_id.clone(), events);
+                    self.peak_concurrent_streams =
+                        self.peak_concurrent_streams.max(self.open_streams.len());
+                    metadata(
+                        json!({"request_id":format!("request-{}",self.executions.len()),"stream":stream_id}),
+                    )
+                } else {
+                    assert!(!self.model_open, "previous model stream was not released");
+                    self.model_open = true;
+                    metadata(
+                        json!({"request_id":format!("request-{}",self.executions.len()),"stream":"stream-one"}),
+                    )
+                }
             }
             "host.model.stream_read" => {
                 if self.fail {
@@ -763,6 +849,27 @@ impl Host {
                     fault.send_state = gateway_plugin_sdk::SendState::Sent;
                     fault.details = Some(json!({"raw_upstream_error":"fixture-secret"}));
                     return Err(fault);
+                }
+                if self.allow_concurrent_streams {
+                    let stream_id = params["stream"].as_str().unwrap().to_owned();
+                    let queue = self
+                        .open_streams
+                        .get_mut(&stream_id)
+                        .expect("read after EOF or close");
+                    let Some(event) = queue.pop_front() else {
+                        self.open_streams.remove(&stream_id);
+                        return metadata(json!({"events":0,"end":true}));
+                    };
+                    let end = self.end_with_last && queue.is_empty();
+                    if end {
+                        self.open_streams.remove(&stream_id);
+                    }
+                    let payload = ModelEventBatch {
+                        events: vec![event],
+                    }
+                    .encode()
+                    .unwrap();
+                    return Ok((json!({"events":1,"end":end}), payload));
                 }
                 assert!(self.model_open, "read after EOF or close");
                 if let Some((state, payload)) = self.model_read_reply.take() {
@@ -829,6 +936,14 @@ impl Host {
                 Ok((json!({"events":1,"end":end}), payload))
             }
             "host.model.stream_close" => {
+                if self.allow_concurrent_streams {
+                    let stream_id = params["stream"].as_str().unwrap();
+                    assert!(
+                        self.open_streams.remove(stream_id).is_some(),
+                        "close after EOF or duplicate close"
+                    );
+                    return metadata(json!({}));
+                }
                 assert!(self.model_open, "close after EOF or duplicate close");
                 self.model_open = false;
                 self.model_events = None;

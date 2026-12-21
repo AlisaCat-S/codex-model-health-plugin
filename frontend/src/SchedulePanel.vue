@@ -16,6 +16,8 @@ import {
   formatBytes, formatMinuteOfDay, parseTimeToMinuteOfDay, formatTimezoneOffset, describeSchedule,
   decisionLabel, decisionTone, formatExactTime, problemAccountStatusLabel, problemAccountStatusTone,
   overviewLogSnapshot, loadedLogsSnapshot, shouldRefreshLogsAfterOverview,
+  formatLiveCandidateMetric, activeCheckPollDelayMs, estimatePolicyCapacity,
+  DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY,
 } from './scheduleUtils'
 import type { LoadedLogsSnapshot } from './scheduleUtils'
 import AttemptTable from './AttemptTable.vue'
@@ -50,8 +52,9 @@ const formEndTime = ref('23:00')
 const formTimezoneOffset = ref(-new Date().getTimezoneOffset())
 const formJitterMinutes = ref(15)
 
-// Retention & deletion confirm
+// Retention, concurrency & deletion confirm
 const retentionInput = ref(60)
+const concurrencyInput = ref(DEFAULT_MAX_CONCURRENCY)
 const confirmDeletePolicy = ref<SchedulePolicy | null>(null)
 const confirmEnableAccount = ref<{ account_id: string; account_name: string } | null>(null)
 
@@ -194,32 +197,71 @@ const logDetailCandidates = computed<[string, number][]>(() => {
 })
 
 const policyColumns: TableColumn<SchedulePolicy>[] = [
-  { key: 'name', label: '策略名称', kind: 'custom', size: 'xl' },
-  { key: 'target', label: '检测目标', kind: 'custom', size: 'xl' },
-  { key: 'model', label: '方法与模型', kind: 'custom', size: 'xl' },
-  { key: 'schedule', label: '随机调度规则', kind: 'custom', size: 'xl' },
-  { key: 'next', label: '下次最近检测', kind: 'custom', size: 'lg' },
-  { key: 'status', label: '状态', kind: 'custom', size: 'sm' },
-  { key: 'actions', label: '操作', kind: 'actions' },
+  { key: 'name', label: '策略与目标', kind: 'custom', minWidth: 210 },
+  { key: 'model', label: '方法与模型', kind: 'custom', minWidth: 176 },
+  { key: 'schedule', label: '调度规则与下次检测', kind: 'custom', minWidth: 210 },
+  { key: 'status', label: '状态', kind: 'custom', width: 72, fixedWidth: true, align: 'center' },
+  { key: 'actions', label: '操作', kind: 'custom', width: 196, fixedWidth: true, fixed: false, align: 'center' },
 ]
 
 const memberColumns: TableColumn<PolicyAccountState>[] = [
-  { key: 'account_name', label: '账号', kind: 'identity', size: 'xl' },
-  { key: 'host_state', label: '账号状态', kind: 'custom', size: 'xl' },
-  { key: 'last_result', label: '最近检测结果', kind: 'custom', size: 'xl' },
-  { key: 'next_run_at_ms', label: '下次随机检测（精确到秒）', kind: 'custom', size: 'lg' },
-  { key: 'actions', label: '操作', kind: 'actions' },
+  { key: 'account_name', label: '账号', kind: 'identity', minWidth: 150 },
+  { key: 'host_state', label: '账号状态', kind: 'custom', minWidth: 132 },
+  { key: 'last_result', label: '检测状态与结果', kind: 'custom', minWidth: 224 },
+  { key: 'next_run_at_ms', label: '下次随机检测', kind: 'custom', minWidth: 156 },
+  { key: 'actions', label: '操作', kind: 'custom', width: 196, fixedWidth: true, fixed: false, align: 'right' },
 ]
 
 const logColumns: TableColumn<CheckLogIndexEntry>[] = [
-  { key: 'finished_at', label: '检测时间', kind: 'datetime', formatter: v => formatExactTime(Number(v)) },
-  { key: 'policy_name', label: '策略 / 分组', kind: 'custom', size: 'xl' },
-  { key: 'account_name', label: '账号', kind: 'identity', size: 'xl' },
-  { key: 'model', label: '方法 / 模型', kind: 'custom', size: 'lg' },
-  { key: 'top', label: '第一候选', kind: 'custom', size: 'lg' },
-  { key: 'result', label: '结论与动作', kind: 'custom', size: 'xl' },
-  { key: 'actions', label: '明细', kind: 'actions' },
+  { key: 'finished_at', label: '检测时间', kind: 'datetime', minWidth: 164, formatter: v => formatExactTime(Number(v)) },
+  { key: 'policy_name', label: '策略 / 分组', kind: 'custom', minWidth: 156 },
+  { key: 'account_name', label: '账号', kind: 'identity', minWidth: 148 },
+  { key: 'model', label: '方法 / 模型', kind: 'custom', minWidth: 140 },
+  { key: 'top', label: '第一候选', kind: 'custom', minWidth: 140 },
+  { key: 'result', label: '结论与动作', kind: 'custom', minWidth: 156 },
+  { key: 'actions', label: '明细', kind: 'custom', width: 84, fixedWidth: true, fixed: false, align: 'center' },
 ]
+
+const maxConcurrencyLimit = computed(() =>
+  overview.value?.settings.max_concurrency_limit ?? MAX_MAX_CONCURRENCY,
+)
+
+const activeChecks = computed(() => {
+  if (overview.value?.active_checks?.length) return overview.value.active_checks
+  return overview.value?.active_check ? [overview.value.active_check] : []
+})
+
+const selectedTargetEnabledCount = computed(() => {
+  if (!formTargetId.value) return 0
+  if (formTargetType.value === 'group') {
+    return overview.value?.groups.find(g => g.id === formTargetId.value)?.enabled_account_count ?? 0
+  }
+  const acct = overview.value?.accounts.find(a => a.id === formTargetId.value)
+  return acct?.enabled ? 1 : 0
+})
+
+const formCapacity = computed(() => {
+  if (selectedTargetEnabledCount.value <= 0) return null
+  return estimatePolicyCapacity(
+    selectedTargetEnabledCount.value,
+    formMethod.value,
+    formMethod.value === 'meow' ? formTier.value : 'fixed',
+    {
+      mode: formMode.value,
+      interval_min_hours: formMinHours.value,
+      interval_max_hours: formMaxHours.value,
+      window_start_minute: parseTimeToMinuteOfDay(formStartTime.value),
+      window_end_minute: parseTimeToMinuteOfDay(formEndTime.value),
+      timezone_offset_minutes: formTimezoneOffset.value,
+      jitter_minutes: formJitterMinutes.value,
+    },
+    overview.value?.settings.max_concurrency ?? DEFAULT_MAX_CONCURRENCY,
+  )
+})
+
+function activeCheckForAccount(policyId: string, accountId: string) {
+  return activeChecks.value.find(c => c.policy_id === policyId && c.account_id === accountId) ?? null
+}
 
 function errMsg(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
@@ -292,6 +334,7 @@ async function loadOverview(silent = false): Promise<boolean> {
     overview.value = res
     if (!silent || !hadOverview) {
       retentionInput.value = res.settings.retention_days
+      concurrencyInput.value = res.settings.max_concurrency ?? DEFAULT_MAX_CONCURRENCY
       if (!hadOverview) error.value = ''
     }
     if (selectedPolicyId.value && !res.policies.some(p => p.id === selectedPolicyId.value)) {
@@ -487,11 +530,13 @@ async function triggerPolicy(policyId: string, accountId?: string) {
   busy.value = true
   error.value = ''
   try {
-    const res = await api<{ triggered: number }>('schedules/trigger', {
+    const res = await api<{ triggered: number; staggered?: boolean }>('schedules/trigger', {
       id: policyId,
       ...(accountId ? { account_id: accountId } : {}),
     })
-    notice.value = `已触发 ${res.triggered} 个启用账号立即进入后台巡检队列`
+    notice.value = (res.staggered || res.triggered > 1)
+      ? `已触发 ${res.triggered} 个启用账号进入巡检队列：首个账号立即开始，其余账号已按随机间隔错开执行`
+      : `已触发 ${res.triggered} 个启用账号立即进入后台巡检队列`
     await syncOverviewAndLogs()
   } catch (cause) {
     error.value = errMsg(cause)
@@ -539,6 +584,36 @@ async function saveRetention() {
     }
     notice.value = `日志保留周期已设为 ${res.retention_days} 天${res.pruned_logs > 0 ? `，已清理 ${res.pruned_logs} 条过期日志` : ''}`
     await loadLogs()
+  } catch (cause) {
+    error.value = errMsg(cause)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveConcurrency(targetValue?: number) {
+  if (busy.value) return
+  const nextVal = targetValue ?? concurrencyInput.value
+  const limit = maxConcurrencyLimit.value
+  if (!Number.isInteger(nextVal) || nextVal < 1 || nextVal > limit) {
+    error.value = `定时巡检并发数必须是 1 到 ${limit} 之间的整数`
+    return
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await api<{ max_concurrency: number; max_concurrency_limit?: number; storage: ScheduleOverview['storage'] }>(
+      'schedules/settings',
+      { max_concurrency: nextVal },
+    )
+    concurrencyInput.value = res.max_concurrency
+    if (overview.value) {
+      overview.value.settings.max_concurrency = res.max_concurrency
+      if (res.max_concurrency_limit) overview.value.settings.max_concurrency_limit = res.max_concurrency_limit
+      overview.value.storage = res.storage
+    }
+    notice.value = `定时巡检并发数已设为 ${res.max_concurrency}；多并发下各账号启动时刻仍会自动错开，不会在同一时间刻同时开始`
+    await loadOverview(true)
   } catch (cause) {
     error.value = errMsg(cause)
   } finally {
@@ -629,12 +704,13 @@ async function syncOverviewAndLogs(silentLogs = true) {
 function schedulePoll() {
   clearTimeout(pollTimer)
   if (!disposed && document.visibilityState === 'visible') {
+    const delay = activeCheckPollDelayMs(overview.value)
     pollTimer = setTimeout(async () => {
       if (!busy.value && !savingPolicy.value && !loading.value) {
         await syncOverviewAndLogs()
       }
       schedulePoll()
-    }, 5000)
+    }, delay)
   }
 }
 
@@ -699,7 +775,7 @@ onScopeDispose(() => {
             <span class="section-icon"><Database class="size-5" /></span>
             <div>
               <h2>定时降智巡检与存储状态</h2>
-              <p class="subtitle">动态巡检分组或单账号 · 降智/不符自动禁用 · 随机秒错峰执行</p>
+              <p class="subtitle">动态巡检分组或单账号 · 降智/不符自动禁用 · 多账号自动错峰执行</p>
             </div>
           </div>
           <ZIconButton aria-label="刷新定时巡检状态" :disabled="loading" @click="loadAll"><RefreshCw class="size-4" /></ZIconButton>
@@ -728,6 +804,14 @@ onScopeDispose(() => {
             </span>
           </div>
           <div class="stat-box">
+            <span>定时巡检并发数（上限 {{ maxConcurrencyLimit }}）</span>
+            <div class="flex flex-wrap items-center gap-2 mt-1">
+              <ZInputNumber v-model="concurrencyInput" :min="1" :max="maxConcurrencyLimit" unit="并发" size="small" :disabled="busy" />
+              <ZButton size="small" :loading="busy" @click="saveConcurrency()">保存并发</ZButton>
+            </div>
+            <span class="text-z-xs">多并发可同时检测多账号，启动时刻仍会错开，不在同一刻发包</span>
+          </div>
+          <div class="stat-box">
             <span>日志保留周期（默认 60 天）</span>
             <div class="flex flex-wrap items-center gap-2 mt-1">
               <ZInputNumber v-model="retentionInput" :min="1" :max="3650" unit="天" size="small" :disabled="busy" />
@@ -737,12 +821,80 @@ onScopeDispose(() => {
           </div>
         </div>
 
-        <div v-if="overview?.active_check" class="active-check-bar mt-4" role="status">
-          <div class="flex flex-wrap items-center justify-between gap-2 text-z-sm">
-            <span><strong>正在执行定时巡检：</strong>{{ overview.active_check.policy_name }} · {{ overview.active_check.account_name }}（{{ methodText(overview.active_check.method) }} / {{ overview.active_check.request_model }} → 预期 {{ overview.active_check.expected_model }}）</span>
-            <span class="font-mono text-z-xs">有效样本 {{ overview.active_check.valid_samples }} / {{ overview.active_check.planned }}（已尝试 {{ overview.active_check.attempts }}）</span>
+        <div
+          v-if="overview?.capacity_summary?.insufficient_concurrency"
+          class="capacity-warning-banner mt-4"
+          role="alert"
+        >
+          <div class="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert class="size-4 shrink-0 mt-0.5" />
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <strong class="text-z-sm">
+                {{ overview.capacity_summary.exceeds_max_concurrency ? '策略容量超出最高并发上限' : '当前并发数不足以覆盖策略组内全部账号' }}
+              </strong>
+              <p class="m-0 text-z-xs">{{ overview.capacity_summary.warning }}</p>
+            </div>
           </div>
-          <progress class="sample-progress mt-2 mb-0" :value="overview.active_check.valid_samples" :max="Math.max(1, overview.active_check.planned)" />
+          <ZButton
+            v-if="!overview.capacity_summary.exceeds_max_concurrency && overview.capacity_summary.recommended_concurrency > (overview.settings.max_concurrency ?? 1)"
+            size="small"
+            type="primary"
+            :disabled="busy"
+            @click="saveConcurrency(overview.capacity_summary.recommended_concurrency)"
+          >一键调至 {{ overview.capacity_summary.recommended_concurrency }} 并发</ZButton>
+        </div>
+
+        <div v-if="activeChecks.length" class="active-checks-stack mt-4" role="status">
+          <div v-if="activeChecks.length > 1" class="flex flex-wrap items-center justify-between gap-2 text-z-xs muted">
+            <span><strong>正在并行执行定时巡检：</strong>{{ activeChecks.length }} / {{ overview?.settings.max_concurrency ?? DEFAULT_MAX_CONCURRENCY }} 并发（各账号启动时刻已自动错开）</span>
+          </div>
+          <div
+            v-for="check in activeChecks"
+            :key="`${check.slot ?? 0}-${check.policy_id}-${check.account_id}`"
+            class="active-check-bar"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2 text-z-sm">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <span><strong>正在执行定时巡检：</strong>{{ check.policy_name }} · {{ check.account_name }}（{{ methodText(check.method) }} / {{ check.request_model }} → 预期 {{ check.expected_model }}）</span>
+                <ZTag v-if="check.inflight" type="primary">请求中…</ZTag>
+              </div>
+              <span class="font-mono text-z-xs">
+                有效样本 {{ check.valid_samples }} / {{ check.planned }}（已尝试 {{ check.attempts }}<template v-if="(check.failed_attempts ?? 0) > 0"> · 失败 {{ check.failed_attempts }}</template>）
+              </span>
+            </div>
+            <progress class="sample-progress mt-2 mb-0" :value="check.valid_samples" :max="Math.max(1, check.planned)" />
+            <div class="live-ranking-panel">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <strong class="text-z-xs">当前模型实时排名</strong>
+                <span v-if="check.live_ranking?.note" class="muted text-z-xs">{{ check.live_ranking.note }}</span>
+              </div>
+              <div v-if="check.live_ranking?.candidates?.length" class="live-ranking-grid">
+                <div
+                  v-for="(cand, idx) in check.live_ranking.candidates"
+                  :key="`${cand.model}-${idx}`"
+                  class="live-ranking-item"
+                >
+                  <div class="flex items-center justify-between gap-2 text-z-xs">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="live-ranking-rank">#{{ idx + 1 }}</span>
+                      <span class="truncate font-emphasis">{{ cand.display_name }}</span>
+                      <ZTag v-if="cand.model === check.expected_model" type="success">预期</ZTag>
+                    </div>
+                    <span class="font-mono shrink-0">{{ formatLiveCandidateMetric(cand, check.live_ranking!.mode) }}</span>
+                  </div>
+                  <div
+                    v-if="check.live_ranking.mode === 'probability' && cand.probability != null"
+                    class="candidate-track"
+                  >
+                    <div :style="{ width: `${Math.max(0, Math.min(100, cand.probability * 100))}%` }" />
+                  </div>
+                </div>
+              </div>
+              <p v-else class="m-0 text-z-xs muted">
+                {{ check.live_ranking?.note || '等待首个有效样本返回后计算当前模型排名…' }}
+              </p>
+            </div>
+          </div>
         </div>
       </template>
     </ZCard>
@@ -899,6 +1051,24 @@ onScopeDispose(() => {
           </div>
         </div>
 
+        <div
+          v-if="formCapacity?.insufficient_concurrency"
+          class="capacity-warning-banner mt-4"
+          role="alert"
+        >
+          <div class="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert class="size-4 shrink-0 mt-0.5" />
+            <p class="m-0 text-z-xs">{{ formCapacity.warning }}</p>
+          </div>
+          <ZButton
+            v-if="!formCapacity.exceeds_max_concurrency && formCapacity.recommended_concurrency > (overview?.settings.max_concurrency ?? DEFAULT_MAX_CONCURRENCY)"
+            size="small"
+            type="primary"
+            :disabled="busy"
+            @click="saveConcurrency(formCapacity.recommended_concurrency)"
+          >调至 {{ formCapacity.recommended_concurrency }} 并发</ZButton>
+        </div>
+
         <div class="start-row">
           <p class="muted text-z-xs m-0">
             规则预览：{{ describeSchedule({
@@ -910,6 +1080,7 @@ onScopeDispose(() => {
               timezone_offset_minutes: formTimezoneOffset,
               jitter_minutes: formJitterMinutes,
             }) }}<br>
+            多账号错峰：同策略内多账号自动错开随机时间，避免同时或连续扎堆检测。<br>
             判定规则：筛选出的第一候选不是 <strong>{{ formExpectedModel || '所选预期模型' }}</strong> 或检测结果不符合（如行为偏移 / 拒绝归因 / 非语言模型）时，自动在项目中禁用该账号，其余账号不受影响，下次检测自动跳过已禁用账号。
           </p>
           <div class="flex items-center gap-3">
@@ -942,36 +1113,34 @@ onScopeDispose(() => {
           empty-text="尚未创建定时检测策略。在上方选择分组或账号、检测方法和调度规则即可创建。"
         >
           <template #name="{ row }">
-            <div class="flex flex-col gap-1">
+            <div class="flex flex-col gap-1 min-w-0">
               <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" class="link-btn text-left font-emphasis" @click="inspectPolicyLogs(row)">
                   {{ row.name }}
                 </button>
                 <ZTag v-if="(row.clone_count ?? 0) > 0">{{ row.clone_count }} 个副本</ZTag>
               </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-z-xs">
+                <ZTag>{{ row.target_type === 'group' ? '分组' : '单账号' }}</ZTag>
+                <span class="muted">{{ row.target_name || row.target_id }}（{{ row.enabled_member_count }}/{{ row.member_count }}）</span>
+                <ZTag v-if="row.problem_count > 0" type="danger">问题 {{ row.problem_count }}</ZTag>
+                <ZTag v-if="row.enabled && row.capacity?.insufficient_concurrency" type="warning" :title="row.capacity.warning ?? ''">建议 ≥{{ row.capacity.recommended_concurrency }} 并发</ZTag>
+                <ZTag v-if="row.target_missing" type="warning">目标已删除</ZTag>
+              </div>
               <span v-if="row.cloned_from_policy_name" class="muted text-z-xs">复制自：{{ row.cloned_from_policy_name }}</span>
             </div>
           </template>
-          <template #target="{ row }">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <ZTag>{{ row.target_type === 'group' ? '分组' : '单账号' }}</ZTag>
-              <span>{{ row.target_name || row.target_id }}</span>
-              <span class="muted text-z-xs">（启用 {{ row.enabled_member_count }}/{{ row.member_count }}）</span>
-              <ZTag v-if="row.problem_count > 0" type="danger">问题 {{ row.problem_count }}</ZTag>
-              <ZTag v-if="row.target_missing" type="warning">目标已删除</ZTag>
-            </div>
-          </template>
           <template #model="{ row }">
-            <div class="text-z-xs">
+            <div class="text-z-xs min-w-0">
               <div><strong>{{ methodText(row.method) }}</strong> · {{ row.key_name }}</div>
-              <div class="font-mono muted">{{ row.request_model }} → {{ row.expected_model }} ({{ tierText[row.tier] || row.tier }})</div>
+              <div class="font-mono muted break-all">{{ row.request_model }} → {{ row.expected_model }} ({{ tierText[row.tier] || row.tier }})</div>
             </div>
           </template>
           <template #schedule="{ row }">
-            <span class="text-z-xs">{{ describeSchedule(row.schedule) }}</span>
-          </template>
-          <template #next="{ row }">
-            <span class="text-z-xs font-mono">{{ row.enabled ? formatExactTime(row.next_run_at_ms) : '已暂停' }}</span>
+            <div class="flex flex-col gap-0.5 text-z-xs min-w-0">
+              <span class="font-mono">{{ row.enabled ? `下次：${formatExactTime(row.next_run_at_ms)}` : '已暂停' }}</span>
+              <span class="muted">{{ describeSchedule(row.schedule) }}</span>
+            </div>
           </template>
           <template #status="{ row }">
             <ZSwitch
@@ -982,12 +1151,12 @@ onScopeDispose(() => {
             />
           </template>
           <template #actions="{ row }">
-            <div class="flex items-center gap-1">
-              <ZIconButton :aria-label="`查看策略 ${row.name} 的账号与日志`" @click="inspectPolicyLogs(row)"><FileSearch class="size-4" /></ZIconButton>
-              <ZIconButton :aria-label="`立即执行策略 ${row.name}`" :disabled="busy || !row.enabled || row.enabled_member_count === 0" @click="triggerPolicy(row.id)"><Play class="size-4" /></ZIconButton>
-              <ZIconButton :aria-label="`复制策略 ${row.name}`" :disabled="busy" @click="duplicatePolicy(row)"><Copy class="size-4" /></ZIconButton>
-              <ZIconButton :aria-label="`编辑策略 ${row.name}`" :disabled="busy" @click="editPolicy(row)"><Pencil class="size-4" /></ZIconButton>
-              <ZIconButton :aria-label="`删除策略 ${row.name}`" :disabled="busy" @click="confirmDeletePolicy = row"><Trash2 class="size-4" /></ZIconButton>
+            <div class="table-actions justify-center">
+              <ZIconButton size="small" title="查看账号与日志" :aria-label="`查看策略 ${row.name} 的账号与日志`" @click="inspectPolicyLogs(row)"><FileSearch class="size-4" /></ZIconButton>
+              <ZIconButton size="small" title="立即执行策略" :aria-label="`立即执行策略 ${row.name}`" :disabled="busy || !row.enabled || row.enabled_member_count === 0" @click="triggerPolicy(row.id)"><Play class="size-4" /></ZIconButton>
+              <ZIconButton size="small" title="复制策略" :aria-label="`复制策略 ${row.name}`" :disabled="busy" @click="duplicatePolicy(row)"><Copy class="size-4" /></ZIconButton>
+              <ZIconButton size="small" title="编辑策略" :aria-label="`编辑策略 ${row.name}`" :disabled="busy" @click="editPolicy(row)"><Pencil class="size-4" /></ZIconButton>
+              <ZIconButton size="small" title="删除策略" :aria-label="`删除策略 ${row.name}`" :disabled="busy" @click="confirmDeletePolicy = row"><Trash2 class="size-4" /></ZIconButton>
             </div>
           </template>
         </ZTable>
@@ -1002,7 +1171,7 @@ onScopeDispose(() => {
             <h2>策略账号明细 · {{ selectedPolicy.name }}</h2>
             <p class="subtitle">
               {{ selectedPolicy.target_type === 'group' ? `动态分组「${selectedPolicy.target_name}」` : `单账号「${selectedPolicy.target_name}」` }} ·
-              每个账号拥有独立的随机巡检时间（精确到秒），禁用账号自动跳过
+              每个账号拥有独立的随机巡检时间（精确到秒），同组多账号自动错开执行，禁用账号自动跳过
             </p>
           </div>
           <div class="flex gap-2">
@@ -1014,6 +1183,7 @@ onScopeDispose(() => {
       </template>
       <template #body>
         <ZTable
+          row-key="account_id"
           :columns="memberColumns"
           :data="selectedPolicy.accounts"
           empty-text="该策略目标下当前没有 OpenAI 账号。"
@@ -1025,7 +1195,34 @@ onScopeDispose(() => {
             <ZTag v-else type="warning">已禁用（跳过）</ZTag>
           </template>
           <template #last_result="{ row }">
-            <div class="flex flex-col gap-0.5">
+            <div v-if="activeCheckForAccount(selectedPolicy.id, row.account_id)" class="flex flex-col gap-1 min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <ZTag type="primary">
+                  检测中 {{ activeCheckForAccount(selectedPolicy.id, row.account_id)!.valid_samples }}/{{ activeCheckForAccount(selectedPolicy.id, row.account_id)!.planned }}
+                </ZTag>
+                <span v-if="activeCheckForAccount(selectedPolicy.id, row.account_id)!.inflight" class="muted text-z-xs">请求中…</span>
+              </div>
+              <div
+                v-if="activeCheckForAccount(selectedPolicy.id, row.account_id)!.live_ranking?.candidates?.length"
+                class="member-live-ranking"
+              >
+                <div
+                  v-for="(cand, idx) in activeCheckForAccount(selectedPolicy.id, row.account_id)!.live_ranking!.candidates.slice(0, 3)"
+                  :key="`${cand.model}-${idx}`"
+                  class="flex items-center justify-between gap-2 text-z-xs"
+                >
+                  <span class="truncate"><span class="live-ranking-rank">#{{ idx + 1 }}</span> {{ cand.display_name }}</span>
+                  <span class="font-mono shrink-0">{{ formatLiveCandidateMetric(cand, activeCheckForAccount(selectedPolicy.id, row.account_id)!.live_ranking!.mode) }}</span>
+                </div>
+              </div>
+              <span v-else class="muted text-z-xs">
+                {{ activeCheckForAccount(selectedPolicy.id, row.account_id)!.live_ranking?.note || '等待首个有效样本返回…' }}
+              </span>
+              <span v-if="row.last_decision" class="muted text-z-xs">
+                上次：{{ decisionLabel(row.last_decision, row.last_action_taken ?? (row.auto_disabled ? 'disabled' : 'none')) }}
+              </span>
+            </div>
+            <div v-else class="flex flex-col gap-0.5 min-w-0">
               <div class="flex flex-wrap items-center gap-1.5">
                 <ZTag :type="decisionTone(row.last_decision, row.last_action_taken ?? (row.auto_disabled ? 'disabled' : 'none'))">
                   {{ decisionLabel(row.last_decision, row.last_action_taken ?? (row.auto_disabled ? 'disabled' : 'none')) }}
@@ -1038,19 +1235,20 @@ onScopeDispose(() => {
             </div>
           </template>
           <template #next_run_at_ms="{ row }">
-            <span v-if="!row.currently_enabled" class="muted text-z-xs">已跳过（等待人工恢复）</span>
+            <span v-if="activeCheckForAccount(selectedPolicy.id, row.account_id)" class="text-z-xs font-emphasis">正在检测中…</span>
+            <span v-else-if="!row.currently_enabled" class="muted text-z-xs">已跳过（等待人工恢复）</span>
             <span v-else-if="!selectedPolicy.enabled" class="muted text-z-xs">策略已暂停</span>
             <span v-else class="font-mono text-z-xs">{{ formatExactTime(row.next_run_at_ms) }}</span>
           </template>
           <template #actions="{ row }">
-            <div class="flex items-center gap-1">
+            <div class="table-actions justify-end">
               <ZButton size="small" @click="inspectAccountLogs(row.account_id, selectedPolicy.id)">日志</ZButton>
               <ZButton
                 v-if="row.currently_enabled && selectedPolicy.enabled"
                 size="small"
-                :disabled="busy"
+                :disabled="busy || !!activeCheckForAccount(selectedPolicy.id, row.account_id)"
                 @click="triggerPolicy(selectedPolicy.id, row.account_id)"
-              >立即测</ZButton>
+              >{{ activeCheckForAccount(selectedPolicy.id, row.account_id) ? '检测中' : '立即测' }}</ZButton>
               <ZButton
                 v-if="!row.currently_enabled"
                 size="small"

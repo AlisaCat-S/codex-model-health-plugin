@@ -5,9 +5,12 @@ use crate::{
     management::{account_name_for_display, reply},
     now_ms,
     schedule::{
-        AccountScheduleState, ActionTaken, CheckDecision, MAX_POLICIES, MAX_RETENTION_DAYS,
-        MIN_RETENTION_DAYS, ScheduleConfig, SchedulePolicy, TargetType, compute_next_run_at_ms,
-        next_random_u64, unique_id,
+        AccountScheduleState, ActionTaken, CheckDecision, MAX_MAX_CONCURRENCY, MAX_POLICIES,
+        MAX_RETENTION_DAYS, MIN_MAX_CONCURRENCY, MIN_RETENTION_DAYS, PolicyCapacityAssessment,
+        ScheduleConfig, SchedulePolicy, TargetType, assess_global_capacity, assess_policy_capacity,
+        compute_batch_trigger_stagger_with_concurrency_ms, compute_staggered_initial_runs,
+        compute_staggered_next_run_at_ms, extract_live_ranking, next_random_u64, shuffle_slice,
+        unique_id,
     },
     schedule_store::{self, LogFilter},
     scheduler,
@@ -84,7 +87,10 @@ struct TriggerInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsInput {
-    retention_days: u32,
+    #[serde(default)]
+    retention_days: Option<u32>,
+    #[serde(default)]
+    max_concurrency: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +237,9 @@ fn build_initial_account_states(
         TargetType::Account => vec![target_id.to_owned()],
     };
     let mut states = BTreeMap::new();
+    let mut pending: Vec<(String, String, Option<AccountScheduleState>)> = Vec::new();
+    let mut preserved_times: Vec<u64> = Vec::new();
+
     for aid in member_ids {
         let Some(acct) = inventory.accounts.iter().find(|a| a.account_id == aid) else {
             continue;
@@ -238,31 +247,55 @@ fn build_initial_account_states(
         let display = account_name_for_display(acct.email.as_deref(), &acct.name);
         if let Some(prev) = existing.and_then(|map| map.get(&aid)) {
             let mut copy = prev.clone();
-            copy.account_name = display;
+            copy.account_name = display.clone();
             if reschedule {
-                copy.next_run_at_ms = compute_next_run_at_ms(schedule, now, true, &mut rng);
+                pending.push((aid, display, Some(copy)));
+            } else {
+                preserved_times.push(copy.next_run_at_ms);
+                states.insert(aid, copy);
             }
-            states.insert(aid, copy);
         } else {
-            let next_run = compute_next_run_at_ms(schedule, now, true, &mut rng);
-            states.insert(
-                aid.clone(),
-                AccountScheduleState {
-                    account_id: aid,
-                    account_name: display,
-                    next_run_at_ms: next_run,
-                    last_run_at_ms: None,
-                    last_decision: None,
-                    last_action_taken: None,
-                    last_log_id: None,
-                    last_verdict: None,
-                    last_top_model: None,
-                    last_top_probability: None,
-                    last_reason: None,
-                    auto_disabled: false,
-                    auto_disabled_at_ms: None,
-                },
-            );
+            pending.push((aid, display, None));
+        }
+    }
+
+    if !pending.is_empty() {
+        let scheduled_times = if preserved_times.is_empty() || reschedule {
+            compute_staggered_initial_runs(schedule, now, pending.len(), &mut rng)
+        } else {
+            let mut peers = preserved_times;
+            let mut times = Vec::with_capacity(pending.len());
+            for _ in 0..pending.len() {
+                let ts = compute_staggered_next_run_at_ms(schedule, now, true, &peers, &mut rng);
+                peers.push(ts);
+                times.push(ts);
+            }
+            times
+        };
+        for ((aid, display, prev), next_run) in pending.into_iter().zip(scheduled_times) {
+            if let Some(mut copy) = prev {
+                copy.next_run_at_ms = next_run;
+                states.insert(aid, copy);
+            } else {
+                states.insert(
+                    aid.clone(),
+                    AccountScheduleState {
+                        account_id: aid,
+                        account_name: display,
+                        next_run_at_ms: next_run,
+                        last_run_at_ms: None,
+                        last_decision: None,
+                        last_action_taken: None,
+                        last_log_id: None,
+                        last_verdict: None,
+                        last_top_model: None,
+                        last_top_probability: None,
+                        last_reason: None,
+                        auto_disabled: false,
+                        auto_disabled_at_ms: None,
+                    },
+                );
+            }
         }
     }
     states
@@ -275,19 +308,20 @@ async fn overview(
     let inventory = scheduler::fetch_host_inventory(host).await?;
     let keys = host::keys(host).await?;
 
-    let (settings, policies, active_check, storage) = {
+    let (settings, policies, active_checks, storage) = {
         let mut state = service.state.lock().await;
         let sync = scheduler::sync_with_host(host, &inventory).await?;
         state.last_schedule_sync_ms = now_ms();
         state.schedule_sync_dirty = false;
-        let active_record = schedule_store::load_active_check(host).await?;
+        let mut active_list =
+            schedule_store::list_active_checks(host, MAX_MAX_CONCURRENCY as usize).await?;
+        active_list.sort_by(|a, b| a.1.started_at.cmp(&b.1.started_at).then_with(|| a.0.cmp(&b.0)));
         let mut schedules_bytes = sync.schedules_bytes;
         let mut schedules_records = sync.schedules_records;
-        let active = active_record.map(|(c, _, b)| {
-            schedules_bytes = schedules_bytes.saturating_add(b as u64);
+        for (_, _, _, b) in &active_list {
+            schedules_bytes = schedules_bytes.saturating_add(*b as u64);
             schedules_records = schedules_records.saturating_add(1);
-            c
-        });
+        }
         let storage = schedule_store::storage_stats_with_schedules(
             host,
             sync.settings.retention_days,
@@ -295,7 +329,7 @@ async fn overview(
             schedules_records,
         )
         .await?;
-        (sync.settings, sync.policies, active, storage)
+        (sync.settings, sync.policies, active_list, storage)
     };
 
     let accounts_by_id: BTreeMap<&str, &gateway_plugin_sdk::call::host::AuthRuntimeAccount> =
@@ -353,7 +387,11 @@ async fn overview(
         }
     }
 
+    let configured_concurrency = settings
+        .max_concurrency
+        .clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY);
     let mut problem_accounts: Vec<Value> = Vec::new();
+    let mut active_policy_capacities: Vec<PolicyCapacityAssessment> = Vec::new();
     let policies_view: Vec<Value> = policies
         .iter()
         .map(|p| {
@@ -436,6 +474,17 @@ async fn overview(
                 })
             });
 
+            let capacity = assess_policy_capacity(
+                enabled_member_count,
+                p.method,
+                &p.tier,
+                &p.schedule,
+                configured_concurrency,
+            );
+            if p.enabled && !p.target_missing {
+                active_policy_capacities.push(capacity.clone());
+            }
+
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -462,6 +511,7 @@ async fn overview(
                 "disabled_member_count": disabled_member_count,
                 "problem_count": problem_count,
                 "next_run_at_ms": next_run_at_ms,
+                "capacity": capacity,
                 "accounts": accounts_list,
             })
         })
@@ -479,30 +529,53 @@ async fn overview(
         tb.cmp(&ta)
     });
 
-    let active_view = active_check.map(|c| {
-        json!({
-            "policy_id": c.policy_id,
-            "policy_name": c.policy_name,
-            "account_id": c.account_id,
-            "account_name": c.account_name,
-            "method": c.method,
-            "request_model": c.request_model,
-            "expected_model": c.expected_model,
-            "started_at": c.started_at,
-            "attempts": c.attempts.len(),
-            "valid_samples": c.attempts.iter().filter(|a| a["status"] == "ok").count(),
-            "planned": c.jobs().len(),
+    let active_views: Vec<Value> = active_checks
+        .into_iter()
+        .map(|(slot, c, _, _)| {
+            let valid_samples = c.attempts.iter().filter(|a| a["status"] == "ok").count();
+            let failed_attempts = c.attempts.iter().filter(|a| a["status"] == "error").count();
+            let planned = c.jobs().len();
+            let live_ranking = c
+                .live_ranking
+                .unwrap_or_else(|| extract_live_ranking(c.method, &Value::Null, valid_samples));
+            json!({
+                "slot": slot,
+                "policy_id": c.policy_id,
+                "policy_name": c.policy_name,
+                "account_id": c.account_id,
+                "account_name": c.account_name,
+                "method": c.method,
+                "request_model": c.request_model,
+                "expected_model": c.expected_model,
+                "started_at": c.started_at,
+                "attempts": c.attempts.len(),
+                "valid_samples": valid_samples,
+                "failed_attempts": failed_attempts,
+                "inflight": c.inflight,
+                "planned": planned,
+                "live_ranking": live_ranking,
+            })
         })
-    });
+        .collect();
+    let active_refs: Vec<_> = active_policy_capacities.iter().collect();
+    let capacity_summary =
+        assess_global_capacity(&active_refs, configured_concurrency, active_views.len());
+    let first_active = active_views.first().cloned();
 
     reply(json!({
-        "settings": { "retention_days": settings.retention_days },
+        "settings": {
+            "retention_days": settings.retention_days,
+            "max_concurrency": configured_concurrency,
+            "max_concurrency_limit": MAX_MAX_CONCURRENCY,
+        },
         "storage": storage,
         "groups": groups_view,
         "accounts": accounts_view,
         "keys": keys,
         "policies": policies_view,
-        "active_check": active_view,
+        "active_check": first_active,
+        "active_checks": active_views,
+        "capacity_summary": capacity_summary,
         "problem_accounts": problem_accounts,
     }))
 }
@@ -713,9 +786,37 @@ async fn toggle(
     policy.enabled = query.enabled;
     if query.enabled {
         let mut rng = next_random_u64;
-        for acct in policy.account_states.values_mut() {
+        let mut overdue_ids = Vec::new();
+        let mut future_peers = Vec::new();
+        for (aid, acct) in &policy.account_states {
             if acct.next_run_at_ms <= now {
-                acct.next_run_at_ms = compute_next_run_at_ms(&policy.schedule, now, true, &mut rng);
+                overdue_ids.push(aid.clone());
+            } else {
+                future_peers.push(acct.next_run_at_ms);
+            }
+        }
+        if !overdue_ids.is_empty() {
+            let scheduled_times = if future_peers.is_empty() && overdue_ids.len() > 1 {
+                compute_staggered_initial_runs(&policy.schedule, now, overdue_ids.len(), &mut rng)
+            } else {
+                let mut times = Vec::with_capacity(overdue_ids.len());
+                for _ in 0..overdue_ids.len() {
+                    let ts = compute_staggered_next_run_at_ms(
+                        &policy.schedule,
+                        now,
+                        true,
+                        &future_peers,
+                        &mut rng,
+                    );
+                    future_peers.push(ts);
+                    times.push(ts);
+                }
+                times
+            };
+            for (aid, next_run) in overdue_ids.into_iter().zip(scheduled_times) {
+                if let Some(acct) = policy.account_states.get_mut(&aid) {
+                    acct.next_run_at_ms = next_run;
+                }
             }
         }
     }
@@ -751,7 +852,8 @@ async fn trigger(
         return Err(invalid("请先启用该策略后再立即触发检测"));
     }
     let now = now_ms();
-    let mut triggered = 0usize;
+    let mut staggered = false;
+    let triggered: usize;
     if let Some(target_aid) = query.account_id.as_deref().filter(|s| !s.is_empty()) {
         if !enabled_ids.contains(target_aid) {
             return Err(invalid("该账号当前处于禁用状态，已自动跳过，请先恢复启用后再检测"));
@@ -761,16 +863,39 @@ async fn trigger(
         };
         acct.next_run_at_ms = now;
         triggered = 1;
+        if state.in_flight_scheduled_slots.is_empty() {
+            state.next_scheduled_launch_allowed_ms = 0;
+        }
     } else {
-        for (aid, acct) in &mut policy.account_states {
-            if enabled_ids.contains(aid) {
-                acct.next_run_at_ms = now;
-                triggered += 1;
+        let (settings, _) = schedule_store::load_or_default_settings(host).await?;
+        let mut rng = next_random_u64;
+        let mut enabled_aids: Vec<String> = policy
+            .account_states
+            .keys()
+            .filter(|aid| enabled_ids.contains(aid.as_str()))
+            .cloned()
+            .collect();
+        if enabled_aids.is_empty() {
+            return Err(invalid("当前策略下没有已启用的账号可供检测"));
+        }
+        shuffle_slice(&mut enabled_aids, &mut rng);
+        let run_times = compute_batch_trigger_stagger_with_concurrency_ms(
+            &policy.schedule,
+            now,
+            enabled_aids.len(),
+            settings.max_concurrency,
+            &mut rng,
+        );
+        triggered = enabled_aids.len();
+        staggered = triggered > 1;
+        for (aid, ts) in enabled_aids.into_iter().zip(run_times) {
+            if let Some(acct) = policy.account_states.get_mut(&aid) {
+                acct.next_run_at_ms = ts;
             }
         }
-    }
-    if triggered == 0 {
-        return Err(invalid("当前策略下没有已启用的账号可供检测"));
+        if state.in_flight_scheduled_slots.is_empty() {
+            state.next_scheduled_launch_allowed_ms = 0;
+        }
     }
     policy.updated_at = now;
     schedule_store::save_policy(host, &policy, Some(version)).await?;
@@ -778,7 +903,7 @@ async fn trigger(
     state.schedule_sync_dirty = false;
     drop(state);
     service.wake.notify_one();
-    reply(json!({ "triggered": triggered, "policy_id": policy.id }))
+    reply(json!({ "triggered": triggered, "staggered": staggered, "policy_id": policy.id }))
 }
 
 async fn delete(
@@ -804,21 +929,49 @@ async fn update_settings(
     host: &HostClient,
     query: SettingsInput,
 ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
-    if !(MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&query.retention_days) {
+    if query.retention_days.is_none() && query.max_concurrency.is_none() {
+        return Err(invalid("请至少指定一项需要更新的设置（日志保留天数或并发数）"));
+    }
+    if let Some(days) = query.retention_days
+        && !(MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&days)
+    {
         return Err(invalid(format!(
             "日志保留天数必须在 {MIN_RETENTION_DAYS} 到 {MAX_RETENTION_DAYS} 天之间"
+        )));
+    }
+    if let Some(conc) = query.max_concurrency
+        && !(MIN_MAX_CONCURRENCY..=MAX_MAX_CONCURRENCY).contains(&conc)
+    {
+        return Err(invalid(format!(
+            "定时巡检并发数必须在 {MIN_MAX_CONCURRENCY} 到 {MAX_MAX_CONCURRENCY} 之间"
         )));
     }
     let _lock = service.state.lock().await;
     let (mut settings, version) = schedule_store::load_or_default_settings(host).await?;
     let now = now_ms();
-    settings.retention_days = query.retention_days;
+    let mut pruned_logs = 0u64;
+    let mut concurrency_changed = false;
+    if let Some(days) = query.retention_days {
+        settings.retention_days = days;
+        pruned_logs = schedule_store::prune_expired_logs(host, days, now).await?;
+    }
+    if let Some(conc) = query.max_concurrency
+        && settings.max_concurrency != conc
+    {
+        settings.max_concurrency = conc;
+        concurrency_changed = true;
+    }
     settings.updated_at = now;
     schedule_store::save_settings(host, &settings, version).await?;
-    let pruned_logs = schedule_store::prune_expired_logs(host, query.retention_days, now).await?;
     let storage = schedule_store::storage_stats(host).await?;
+    drop(_lock);
+    if concurrency_changed {
+        service.wake.notify_one();
+    }
     reply(json!({
         "retention_days": settings.retention_days,
+        "max_concurrency": settings.max_concurrency.clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY),
+        "max_concurrency_limit": MAX_MAX_CONCURRENCY,
         "pruned_logs": pruned_logs,
         "storage": storage,
     }))
@@ -887,13 +1040,23 @@ async fn enable_account(
     let now = now_ms();
     let mut rng = next_random_u64;
     for (mut policy, version) in policies {
-        if let Some(acct) = policy.account_states.get_mut(&query.account_id) {
-            acct.auto_disabled = false;
-            acct.auto_disabled_at_ms = None;
-            if acct.last_action_taken.is_some() {
-                acct.last_action_taken = Some(ActionTaken::None);
+        if policy.account_states.contains_key(&query.account_id) {
+            let peers: Vec<u64> = policy
+                .account_states
+                .iter()
+                .filter(|(aid, _)| aid.as_str() != query.account_id.as_str())
+                .map(|(_, st)| st.next_run_at_ms)
+                .collect();
+            let next_run =
+                compute_staggered_next_run_at_ms(&policy.schedule, now, true, &peers, &mut rng);
+            if let Some(acct) = policy.account_states.get_mut(&query.account_id) {
+                acct.auto_disabled = false;
+                acct.auto_disabled_at_ms = None;
+                if acct.last_action_taken.is_some() {
+                    acct.last_action_taken = Some(ActionTaken::None);
+                }
+                acct.next_run_at_ms = next_run;
             }
-            acct.next_run_at_ms = compute_next_run_at_ms(&policy.schedule, now, true, &mut rng);
             policy.updated_at = now;
             let _ = schedule_store::save_policy(host, &policy, Some(version)).await;
         }

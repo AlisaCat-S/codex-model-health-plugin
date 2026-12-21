@@ -1,5 +1,5 @@
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
-import type { Catalog, CheckLogRecord, DubiasReport, MethodCatalog, ModelTraceReport, Report, Run, History, SchedulePolicy, UpstreamSource } from './api'
+import type { ActiveCheckSummary, Catalog, CheckLogRecord, DubiasReport, MethodCatalog, ModelTraceReport, Report, Run, History, SchedulePolicy, UpstreamSource } from './api'
 import { accountDisplayName } from './accountDisplay'
 
 const params = new URLSearchParams(location.search)
@@ -51,14 +51,25 @@ export function installPreview() {
   document.body.style.padding='24px'
   const runs: Run[] = params.get('scenario') === 'empty' ? [] : [example('0-1')]
   let retentionDays = 60
+  let maxConcurrency = params.get('scenario') === 'concurrent' ? 3 : 1
   const previewAccountStates = [
     { id: 'demo-a', name: 'OPENAI账号', email: 'primary@example.com', display_name: 'primary@example.com', plan: 'pro', enabled: true, group_ids: ['grp-monthly'] },
     { id: 'demo-b', name: 'OPENAI账号', email: 'backup@example.com', display_name: 'backup@example.com', plan: 'plus', enabled: false, group_ids: ['grp-monthly'] },
     { id: 'demo-c', name: '无邮箱账号', email: '   ', display_name: '无邮箱账号', plan: 'free', enabled: true, group_ids: ['grp-stable'] },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      id: `demo-pool-${i + 1}`,
+      name: `号池账号 ${i + 1}`,
+      email: `pool-${i + 1}@example.com`,
+      display_name: `pool-${i + 1}@example.com`,
+      plan: 'plus',
+      enabled: true,
+      group_ids: ['grp-large'],
+    })),
   ]
   const previewGroups = [
     { id: 'grp-monthly', name: '月抛账号分组', color: '#FF8800FF', enabled: true },
     { id: 'grp-stable', name: '主力账号分组', color: '#00AA88FF', enabled: true },
+    { id: 'grp-large', name: '大号池分组（40 号）', color: '#4477FFFF', enabled: true },
   ]
   const previewLogs: CheckLogRecord[] = params.get('scenario') === 'empty' ? [] : [
     {
@@ -132,6 +143,82 @@ export function installPreview() {
       attempts: [1, 2, 3].map(i => ({ job_id: `dubias-${i}`, status: 'ok', answer: '147, 23, 311, 88…', answer_truncated: true, request_id: `preview-ok-${i}` })),
     },
   ]
+  let previewActiveChecks: ActiveCheckSummary[] = params.get('scenario') === 'concurrent' ? [
+    {
+      slot: 0,
+      policy_id: 'pol-preview-1',
+      policy_name: '月抛账号分组定时巡检',
+      account_id: 'demo-a',
+      account_name: 'primary@example.com',
+      method: 'dubias',
+      request_model: 'gpt-6-astra',
+      expected_model: 'gpt-6-astra',
+      started_at: Date.now() - 42_000,
+      attempts: 1,
+      valid_samples: 1,
+      failed_attempts: 0,
+      inflight: 'dubias-2',
+      planned: 3,
+      live_ranking: {
+        mode: 'score',
+        note: '部分样本实时排序分（满 3 个有效样本后计算闭集校准概率）',
+        candidates: [
+          { model: 'gpt-6-astra', display_name: 'gpt-6-astra/6.1-sol', probability: null, score: 3.82 },
+          { model: 'gpt-6.2-astra', display_name: 'gpt-6.2-astra', probability: null, score: 2.94 },
+        ],
+      },
+    },
+    {
+      slot: 1,
+      policy_id: 'pol-preview-1',
+      policy_name: '月抛账号分组定时巡检',
+      account_id: 'demo-c',
+      account_name: '无邮箱账号',
+      method: 'modeltrace',
+      request_model: 'gpt-6-astra',
+      expected_model: 'gpt-6-astra',
+      started_at: Date.now() - 18_000,
+      attempts: 1,
+      valid_samples: 1,
+      failed_attempts: 0,
+      inflight: 'trace-2',
+      planned: 3,
+      live_ranking: {
+        mode: 'probability',
+        note: '基于已完成有效样本的实时归因排名（满 3 样本后得出最终结论）',
+        candidates: [
+          { model: 'gpt-6-astra', display_name: 'gpt-6-astra', probability: 0.78, score: null },
+          { model: 'gpt-6-sol', display_name: 'gpt-6-sol', probability: 0.14, score: null },
+        ],
+      },
+    },
+  ] : params.get('scenario') === 'active-check' ? [{
+    slot: 0,
+    policy_id: 'pol-preview-1',
+    policy_name: '月抛账号分组定时巡检',
+    account_id: 'demo-a',
+    account_name: 'primary@example.com',
+    method: 'dubias',
+    request_model: 'gpt-6-astra',
+    expected_model: 'gpt-6-astra',
+    started_at: Date.now() - 18_000,
+    attempts: 1,
+    valid_samples: 1,
+    failed_attempts: 0,
+    inflight: 'dubias-2',
+    planned: 3,
+    live_ranking: {
+      mode: 'score',
+      note: '部分样本实时排序分（满 3 个有效样本后计算闭集校准概率）',
+      candidates: [
+        { model: 'gpt-6-astra', display_name: 'gpt-6-astra/6.1-sol', probability: null, score: 3.82 },
+        { model: 'gpt-6.2-astra', display_name: 'gpt-6.2-astra', probability: null, score: 2.94 },
+        { model: 'gpt-6.3-astra', display_name: 'gpt-6.3-astra', probability: null, score: 2.41 },
+        { model: 'gpt-6-sol', display_name: 'gpt-6-sol', probability: null, score: 1.95 },
+        { model: 'claude-opus-5', display_name: 'claude-opus-5', probability: null, score: 1.40 },
+      ],
+    },
+  }] : []
   const previewPolicies: SchedulePolicy[] = params.get('scenario') === 'empty' ? [] : [
     {
       id: 'pol-preview-1',
@@ -241,7 +328,68 @@ export function installPreview() {
         last_run_at_ms: a.last_run_at_ms, last_decision: a.last_decision, last_action_taken: a.last_action_taken ?? null, last_verdict: a.last_verdict, last_top_model: a.last_top_model, last_top_probability: a.last_top_probability, last_reason: a.last_reason, last_log_id: a.last_log_id,
         method: p.method, request_model: p.request_model, expected_model: p.expected_model,
       })))
-      return respond({ settings: { retention_days: retentionDays }, storage: previewStorage(), groups, accounts: previewAccountStates, keys: [{ id: 'demo-k', name: '模型体检专用', enabled: true }], policies: previewPolicies, active_check: null, problem_accounts })
+      let totalEnabled = 0
+      let totalLoad = 0
+      let maxReq = 1
+      let overloaded = 0
+      for (const p of previewPolicies) {
+        const est = p.method === 'meow' ? (p.tier === 'high' ? 540 : p.tier === 'medium' ? 360 : 180) : 90
+        const slot = Math.ceil((est * 5) / 4)
+        const budget = Math.max(60, p.schedule.interval_min_hours * 3600)
+        const singleMax = Math.floor(budget / slot)
+        const curMax = Math.floor((budget * maxConcurrency) / slot)
+        const req = p.enabled_member_count <= 0 ? 1 : Math.max(1, Math.ceil((p.enabled_member_count * slot) / budget))
+        const insufficient = p.enabled_member_count > curMax
+        const rec = Math.min(12, req)
+        p.capacity = {
+          enabled_accounts: p.enabled_member_count,
+          estimated_check_secs: est,
+          effective_slot_secs: slot,
+          cycle_budget_secs: budget,
+          single_concurrency_max_accounts: singleMax,
+          current_concurrency_max_accounts: curMax,
+          configured_concurrency: maxConcurrency,
+          required_concurrency: req,
+          recommended_concurrency: rec,
+          exceeds_single_concurrency: p.enabled_member_count > singleMax,
+          insufficient_concurrency: insufficient,
+          exceeds_max_concurrency: req > 12,
+          warning: insufficient ? `当前策略有 ${p.enabled_member_count} 个启用账号，建议将并发数调至至少 ${rec}（启动时刻仍会自动错开）。` : null,
+        }
+        if (p.enabled && !p.target_missing) {
+          totalEnabled += p.enabled_member_count
+          totalLoad += (p.enabled_member_count * slot) / budget
+          maxReq = Math.max(maxReq, req)
+          if (insufficient) overloaded++
+        }
+      }
+      const globalReq = Math.max(1, maxReq, Math.ceil(totalLoad))
+      const globalRec = Math.min(12, globalReq)
+      const globalInsuff = globalReq > maxConcurrency || overloaded > 0
+      const capacity_summary = {
+        configured_concurrency: maxConcurrency,
+        max_concurrency_limit: 12,
+        active_count: previewActiveChecks.length,
+        total_enabled_accounts: totalEnabled,
+        required_concurrency: globalReq,
+        recommended_concurrency: globalRec,
+        insufficient_concurrency: globalInsuff,
+        exceeds_max_concurrency: globalReq > 12,
+        overloaded_policy_count: overloaded,
+        warning: globalInsuff ? `当前并发数（${maxConcurrency}）不足以按周期覆盖全部 ${totalEnabled} 个启用账号，建议调至至少 ${globalRec} 并发；多并发下启动时刻仍会自动错开。` : null,
+      }
+      return respond({
+        settings: { retention_days: retentionDays, max_concurrency: maxConcurrency, max_concurrency_limit: 12 },
+        storage: previewStorage(),
+        groups,
+        accounts: previewAccountStates,
+        keys: [{ id: 'demo-k', name: '模型体检专用', enabled: true }],
+        policies: previewPolicies,
+        active_check: previewActiveChecks[0] ?? null,
+        active_checks: previewActiveChecks,
+        capacity_summary,
+        problem_accounts,
+      })
     }
     if (input.path === 'api/schedules/create' || input.path === 'api/schedules/update') {
       const targetName = data.target_type === 'group' ? (previewGroups.find(g => g.id === data.target_id)?.name ?? data.target_id) : (previewAccountStates.find(a => a.id === data.target_id)?.display_name ?? data.target_id)
@@ -301,7 +449,56 @@ export function installPreview() {
       return respond({ policy: p })
     }
     if (input.path === 'api/schedules/trigger') {
-      return respond({ triggered: 1, policy_id: data.id })
+      const p = previewPolicies.find(x => x.id === data.id)
+      const now = Date.now()
+      let triggered = 1
+      let staggered = false
+      if (p) {
+        const targets = data.account_id
+          ? p.accounts.filter(a => a.account_id === data.account_id && a.currently_enabled)
+          : p.accounts.filter(a => a.currently_enabled)
+        triggered = Math.max(1, targets.length)
+        staggered = targets.length > 1
+        targets.forEach((acct, idx) => {
+          acct.next_run_at_ms = idx === 0 ? now : now + idx * 215_000
+        })
+        if (targets[0]) {
+          previewActiveChecks = [{
+            slot: 0,
+            policy_id: p.id,
+            policy_name: p.name,
+            account_id: targets[0].account_id,
+            account_name: targets[0].account_name,
+            method: p.method,
+            request_model: p.request_model,
+            expected_model: p.expected_model,
+            started_at: now,
+            attempts: 1,
+            valid_samples: 1,
+            failed_attempts: 0,
+            inflight: `${p.method}-2`,
+            planned: p.method === 'meow' ? 36 : 3,
+            live_ranking: {
+              mode: p.method === 'dubias' ? 'score' : 'probability',
+              note: p.method === 'dubias'
+                ? '部分样本实时排序分（满 3 个有效样本后计算闭集校准概率）'
+                : '基于已完成有效样本的实时归因排名（非最终结论）',
+              candidates: p.method === 'dubias'
+                ? [
+                    { model: 'gpt-6-astra', display_name: 'gpt-6-astra/6.1-sol', probability: null, score: 3.82 },
+                    { model: 'gpt-6.2-astra', display_name: 'gpt-6.2-astra', probability: null, score: 2.94 },
+                    { model: 'gpt-6-sol', display_name: 'gpt-6-sol', probability: null, score: 1.95 },
+                  ]
+                : [
+                    { model: 'gpt-6-astra', display_name: 'gpt-6-astra', probability: 0.72, score: null },
+                    { model: 'gpt-6-sol', display_name: 'gpt-6-sol', probability: 0.18, score: null },
+                    { model: 'gpt-5.6-sol', display_name: 'gpt-5.6-sol', probability: 0.08, score: null },
+                  ],
+            },
+          }]
+        }
+      }
+      return respond({ triggered, staggered, policy_id: data.id })
     }
     if (input.path === 'api/schedules/delete') {
       const idx = previewPolicies.findIndex(p => p.id === data.id)
@@ -313,8 +510,9 @@ export function installPreview() {
       return respond({ deleted: true, policy_id: data.id, deleted_logs: removed, storage: previewStorage() })
     }
     if (input.path === 'api/schedules/settings') {
-      retentionDays = Number(data.retention_days) || 60
-      return respond({ retention_days: retentionDays, pruned_logs: 0, storage: previewStorage() })
+      if (data.retention_days != null) retentionDays = Number(data.retention_days) || 60
+      if (data.max_concurrency != null) maxConcurrency = Math.max(1, Math.min(12, Number(data.max_concurrency) || 1))
+      return respond({ retention_days: retentionDays, max_concurrency: maxConcurrency, max_concurrency_limit: 12, pruned_logs: 0, storage: previewStorage() })
     }
     if (input.path === 'api/schedules/logs') {
       let allowedPolicyIds: Set<string> | null = null

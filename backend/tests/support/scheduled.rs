@@ -1412,3 +1412,411 @@ async fn sync_with_host_prunes_expired_deleted_account_and_missing_policy_logs_i
         .collect();
     assert_eq!(ids, BTreeSet::from(["s1-keep", "s2-keep"]));
 }
+
+#[tokio::test]
+async fn multi_account_group_staggers_schedule_batch_trigger_and_exposes_live_ranking() {
+    let peer = Peer::new().await;
+    let mut host = setup_group_host();
+    // Add a 3rd enabled account to grp-monthly so batch staggering spans 3 accounts.
+    host.custom_accounts.as_mut().unwrap().push(json!({
+        "account_id":"acct-third","provider_id":"openai","credential_revision":1,"name":"月抛号3","email":"third@example.com","upstream_user_id":"user-third","upstream_account_id":"up-third","plan_type":"plus","authentication_kind":"oauth","enabled":true,"credential_state":"ready","has_refresh_token":true,"access_token_expires_at_ms":null,"next_refresh_at_ms":null
+    }));
+    host.account_groups_map
+        .insert("acct-third".into(), vec!["grp-monthly".into()]);
+    let enrolled_seq = "247,83,319,14,176,291,52,338,125,203,67,354,159,28,232,104,307,191,46,268,117,342,75,221,9,286,164,331,58,198,143,24,312,95,254,181,37,349,130,216,302,61,170,11,239,88,326,152,277,43,209,119,351,72,194,263,18,335,146,225,97,284,56,173,323,35,248,111,299,162,7,218,340,81,257,134,26,188,315,69,231,149,348,102,274,49,183,320,16,242,91,167,293,64,355,121,206,31,281,155,336,78,227,12,305,139,266,54,197,344,108,251,39,178,314,86,235,160,22,289,128,347,73,214,300,45,185,259,6,153,329,99,244,59,280,116,201,33,352,171,90,267,145,308,21,223,335,65,192,252,110,296,48,179,324,84,237,13,158,275,41,211,343,126,287,70,196,318,29,246,101,165,353,55,228,137,304,19,261,187,76,332,120,249,44,294,163,8,217,310,93,272,151,36,341,205,62,283,132,234,17,177,321,107,258,47,199,350,82,240,144,298,25,213,327,68,182,269";
+    for aid in ["acct-bad", "acct-good", "acct-third"] {
+        host.account_answer_overrides
+            .insert(aid.into(), enrolled_seq.into());
+    }
+
+    let mut bg = Background::new(peer, 3_600_000).await;
+
+    // 1) Initial creation staggers all 3 accounts across the cycle rather than clustering them.
+    let created = bg
+        .api(
+            "api/schedules/create",
+            Some(json!({
+                "name": "多账号错峰与实时排名测试",
+                "enabled": true,
+                "target_type": "group",
+                "target_id": "grp-monthly",
+                "method": "dubias",
+                "key_id": "key-b",
+                "request_model": "gpt-6-astra",
+                "expected_model": "gpt-6-astra",
+                "schedule": {
+                    "mode": "interval",
+                    "interval_min_hours": 4,
+                    "interval_max_hours": 6,
+                    "timezone_offset_minutes": 480,
+                    "jitter_minutes": 15
+                }
+            })),
+            &mut host,
+        )
+        .await
+        .unwrap();
+    let policy_id = created["policy"]["id"].as_str().unwrap().to_owned();
+    let mut initial_times: Vec<u64> = created["policy"]["account_states"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|s| s["next_run_at_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(initial_times.len(), 3);
+    initial_times.sort_unstable();
+    for pair in initial_times.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= 10 * 60 * 1000,
+            "initial group runs should be staggered, got {}s apart",
+            (pair[1] - pair[0]) / 1000
+        );
+    }
+
+    // 2) Batch trigger starts 1 account immediately and staggers remaining 2 by >= 90s each.
+    let trig = bg
+        .api("api/schedules/trigger", Some(json!({"id": policy_id})), &mut host)
+        .await
+        .unwrap();
+    assert_eq!(trig["triggered"], 3);
+    assert_eq!(trig["staggered"], true);
+
+    let ov_after_trig = bg
+        .api("api/schedules/overview", None, &mut host)
+        .await
+        .unwrap();
+    let mut trig_times: Vec<u64> = ov_after_trig["policies"][0]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["next_run_at_ms"].as_u64().unwrap())
+        .collect();
+    trig_times.sort_unstable();
+    assert!(
+        trig_times[1] - trig_times[0] >= 90_000,
+        "batch trigger 2nd account should be staggered >= 90s, got {}ms",
+        trig_times[1] - trig_times[0]
+    );
+    assert!(
+        trig_times[2] - trig_times[1] >= 90_000,
+        "batch trigger 3rd account should be staggered >= 90s, got {}ms",
+        trig_times[2] - trig_times[1]
+    );
+
+    // 3) Mid-check (after 1st valid Dubias sample finishes), persisted active-check exposes partial live_ranking.
+    bg.until(&mut host, |h| {
+        h.extra_state
+            .get("schedules")
+            .and_then(|m| m.get("active-check"))
+            .and_then(|(v, _)| v.get("live_ranking"))
+            .is_some_and(|r| {
+                r["mode"] == "score"
+                    && r["candidates"]
+                        .as_array()
+                        .is_some_and(|arr| !arr.is_empty())
+            })
+    })
+    .await;
+
+    let live_doc = &host.extra_state["schedules"]["active-check"].0["live_ranking"];
+    assert_eq!(live_doc["mode"], "score");
+    assert!(live_doc["candidates"].as_array().unwrap().len() <= 5);
+
+    // Wait for first account check to complete cleanly (only 3 executions total, other 2 still staggered in future).
+    bg.until(&mut host, |h| {
+        h.executions.len() >= 3
+            && h.extra_state
+                .get("schedules")
+                .and_then(|m| m.get("active-check"))
+                .is_none()
+    })
+    .await;
+    assert_eq!(host.executions.len(), 3);
+
+    // 4) Verify `api/schedules/overview` exposes live_ranking for an in-flight Meow check too.
+    host.numeric_answer = false;
+    host.account_answer_overrides.clear();
+    let meow_pol = bg
+        .api(
+            "api/schedules/create",
+            Some(json!({
+                "name": "Meow 实时排名 API 测试",
+                "enabled": true,
+                "target_type": "account",
+                "target_id": "acct-other",
+                "method": "meow",
+                "tier": "low",
+                "key_id": "key-b",
+                "request_model": "gpt-6-astra",
+                "claimed_model": "gpt-6-astra",
+                "expected_model": "gpt-6-astra",
+                "schedule": {
+                    "mode": "interval",
+                    "interval_min_hours": 4,
+                    "interval_max_hours": 4,
+                    "timezone_offset_minutes": 480,
+                    "jitter_minutes": 15
+                }
+            })),
+            &mut host,
+        )
+        .await
+        .unwrap()["policy"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let meow_trig = bg
+        .api(
+            "api/schedules/trigger",
+            Some(json!({"id": meow_pol, "account_id": "acct-other"})),
+            &mut host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meow_trig["staggered"], false);
+    bg.until(&mut host, |h| {
+        h.extra_state
+            .get("schedules")
+            .and_then(|m| m.get("active-check"))
+            .and_then(|(v, _)| v.get("live_ranking"))
+            .is_some_and(|r| {
+                r["mode"] == "probability"
+                    && r["candidates"]
+                        .as_array()
+                        .is_some_and(|arr| !arr.is_empty())
+            })
+    })
+    .await;
+    let ov_live = bg
+        .api("api/schedules/overview", None, &mut host)
+        .await
+        .unwrap();
+    assert_eq!(ov_live["active_check"]["account_id"], "acct-other");
+    assert_eq!(ov_live["active_check"]["live_ranking"]["mode"], "probability");
+    assert!(!ov_live["active_check"]["live_ranking"]["candidates"].as_array().unwrap().is_empty());
+
+    bg.cancel(&mut host).await;
+}
+
+#[tokio::test]
+async fn large_group_warns_single_concurrency_and_concurrent_execution_staggers_launches() {
+    let peer = Peer::with_launch_stagger((60, 100)).await;
+    let mut host = setup_group_host();
+    host.allow_concurrent_streams = true;
+    host.stream_extra_chunks = 10;
+    host.numeric_answer = false;
+    host.account_answer_overrides.clear();
+    host.custom_groups.push(json!({
+        "id": "grp-huge",
+        "name": "大号池分组",
+        "color": "#4477FFFF",
+        "enabled": true
+    }));
+    // Add 35 enabled accounts to grp-huge so 1h Dubias exceeds single concurrency capacity (~31).
+    let huge_ids: Vec<String> = (1..=35).map(|i| format!("acct-huge-{i}")).collect();
+    for id in &huge_ids {
+        host.custom_accounts.as_mut().unwrap().push(json!({
+            "account_id": id,
+            "provider_id": "openai",
+            "credential_revision": 1,
+            "name": id,
+            "email": format!("{id}@example.com"),
+            "upstream_user_id": format!("user-{id}"),
+            "upstream_account_id": format!("up-{id}"),
+            "plan_type": "plus",
+            "authentication_kind": "oauth",
+            "enabled": true,
+            "credential_state": "ready",
+            "has_refresh_token": true,
+            "access_token_expires_at_ms": null,
+            "next_refresh_at_ms": null
+        }));
+        host.account_groups_map
+            .insert(id.clone(), vec!["grp-huge".into()]);
+    }
+
+    let mut bg = Background::new(peer, 3_600_000).await;
+
+    // 1) Create a 1h Dubias policy on grp-huge at default max_concurrency = 1 -> warns!
+    let huge_pol = bg
+        .api(
+            "api/schedules/create",
+            Some(json!({
+                "name": "大号池容量告警测试",
+                "enabled": true,
+                "target_type": "group",
+                "target_id": "grp-huge",
+                "method": "dubias",
+                "key_id": "key-b",
+                "request_model": "gpt-6-astra",
+                "expected_model": "gpt-6-astra",
+                "schedule": {
+                    "mode": "interval",
+                    "interval_min_hours": 1,
+                    "interval_max_hours": 2,
+                    "timezone_offset_minutes": 480,
+                    "jitter_minutes": 15
+                }
+            })),
+            &mut host,
+        )
+        .await
+        .unwrap()["policy"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ov_warn = bg
+        .api("api/schedules/overview", None, &mut host)
+        .await
+        .unwrap();
+    assert_eq!(ov_warn["settings"]["max_concurrency"], 1);
+    assert_eq!(ov_warn["capacity_summary"]["insufficient_concurrency"], true);
+    assert_eq!(ov_warn["capacity_summary"]["recommended_concurrency"], 2);
+    assert!(ov_warn["capacity_summary"]["warning"].as_str().is_some());
+    assert_eq!(ov_warn["policies"][0]["capacity"]["insufficient_concurrency"], true);
+    assert!(ov_warn["policies"][0]["capacity"]["warning"].as_str().is_some());
+
+    // 2) Increase concurrency to 3 -> warning clears!
+    let updated_settings = bg
+        .api(
+            "api/schedules/settings",
+            Some(json!({"max_concurrency": 3})),
+            &mut host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_settings["max_concurrency"], 3);
+    let ov_ok = bg
+        .api("api/schedules/overview", None, &mut host)
+        .await
+        .unwrap();
+    assert_eq!(ov_ok["capacity_summary"]["insufficient_concurrency"], false);
+    assert!(ov_ok["capacity_summary"]["warning"].is_null());
+
+    // Pause huge_pol so it doesn't interfere with the 3-account concurrent execution check below.
+    bg.api(
+        "api/schedules/toggle",
+        Some(json!({"id": huge_pol, "enabled": false})),
+        &mut host,
+    )
+    .await
+    .unwrap();
+
+    // 3) Create a 3-account Meow policy (36 probes each) with all 3 accounts due NOW.
+    host.custom_accounts.as_mut().unwrap().push(json!({
+        "account_id":"acct-third","provider_id":"openai","credential_revision":1,"name":"月抛号3","email":"third@example.com","upstream_user_id":"user-third","upstream_account_id":"up-third","plan_type":"plus","authentication_kind":"oauth","enabled":true,"credential_state":"ready","has_refresh_token":true,"access_token_expires_at_ms":null,"next_refresh_at_ms":null
+    }));
+    host.account_groups_map
+        .insert("acct-third".into(), vec!["grp-monthly".into()]);
+    let conc_pol = bg
+        .api(
+            "api/schedules/create",
+            Some(json!({
+                "name": "并发错峰执行测试",
+                "enabled": true,
+                "target_type": "group",
+                "target_id": "grp-monthly",
+                "method": "meow",
+                "tier": "low",
+                "key_id": "key-b",
+                "request_model": "gpt-6-astra",
+                "claimed_model": "gpt-6-astra",
+                "expected_model": "gpt-6-astra",
+                "schedule": {
+                    "mode": "interval",
+                    "interval_min_hours": 4,
+                    "interval_max_hours": 4,
+                    "timezone_offset_minutes": 480,
+                    "jitter_minutes": 15
+                }
+            })),
+            &mut host,
+        )
+        .await
+        .unwrap()["policy"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Make all 3 accounts due immediately right in persisted state to test runtime launch gating.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    if let Some((pol_val, _)) = host
+        .extra_state
+        .get_mut("schedules")
+        .and_then(|m| m.get_mut(&format!("policy-{conc_pol}")))
+    {
+        for (_, st) in pol_val["account_states"].as_object_mut().unwrap() {
+            st["next_run_at_ms"] = json!(now);
+        }
+    }
+    host.first_execution_at_ms.clear();
+    host.peak_concurrent_streams = 0;
+
+    // Trigger immediate scheduler wake-up without waiting for the 5s idle timer.
+    bg.api(
+        "api/schedules/settings",
+        Some(json!({"max_concurrency": 2})),
+        &mut host,
+    )
+    .await
+    .unwrap();
+    bg.api(
+        "api/schedules/settings",
+        Some(json!({"max_concurrency": 3})),
+        &mut host,
+    )
+    .await
+    .unwrap();
+
+    // Wait until at least 2 active checks run concurrently and all 3 finish cleanly.
+    let saw_concurrent_active_checks = std::cell::Cell::new(false);
+    bg.until(&mut host, |h| {
+        let active_count = h
+            .extra_state
+            .get("schedules")
+            .map(|m| m.keys().filter(|k| k.starts_with("active-check")).count())
+            .unwrap_or(0);
+        if active_count >= 2 {
+            saw_concurrent_active_checks.set(true);
+        }
+        h.first_execution_at_ms.len() >= 3
+            && h.extra_state
+                .get("schedules")
+                .is_some_and(|m| !m.keys().any(|k| k.starts_with("active-check")))
+    })
+    .await;
+
+    assert!(
+        saw_concurrent_active_checks.get(),
+        "expected >= 2 active checks concurrently under max_concurrency=3"
+    );
+    assert!(
+        host.peak_concurrent_streams >= 2,
+        "expected >= 2 concurrent host model streams, peak was {}",
+        host.peak_concurrent_streams
+    );
+
+    // Every account's first execution timestamp must be strictly staggered by >= 50ms (60-100ms configured).
+    let mut launch_times: Vec<u64> = host.first_execution_at_ms.values().copied().collect();
+    assert_eq!(launch_times.len(), 3);
+    launch_times.sort_unstable();
+    for pair in launch_times.windows(2) {
+        assert!(
+            pair[1].saturating_sub(pair[0]) >= 50,
+            "concurrent accounts started too close together: {}ms apart",
+            pair[1].saturating_sub(pair[0])
+        );
+    }
+
+    let logs = bg
+        .api("api/schedules/logs", Some(json!({"policy_id": conc_pol})), &mut host)
+        .await
+        .unwrap();
+    assert_eq!(logs["logs"]["total"], 3);
+
+    bg.cancel(&mut host).await;
+}

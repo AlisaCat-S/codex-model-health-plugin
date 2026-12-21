@@ -96,6 +96,35 @@ export interface PolicyAccountState {
   auto_disabled_at_ms?: number | null
 }
 
+export interface PolicyCapacityAssessment {
+  enabled_accounts: number
+  estimated_check_secs: number
+  effective_slot_secs: number
+  cycle_budget_secs: number
+  single_concurrency_max_accounts: number
+  current_concurrency_max_accounts: number
+  configured_concurrency: number
+  required_concurrency: number
+  recommended_concurrency: number
+  exceeds_single_concurrency: boolean
+  insufficient_concurrency: boolean
+  exceeds_max_concurrency: boolean
+  warning?: string | null
+}
+
+export interface GlobalCapacityAssessment {
+  configured_concurrency: number
+  max_concurrency_limit: number
+  active_count: number
+  total_enabled_accounts: number
+  required_concurrency: number
+  recommended_concurrency: number
+  insufficient_concurrency: boolean
+  exceeds_max_concurrency: boolean
+  overloaded_policy_count: number
+  warning?: string | null
+}
+
 export interface SchedulePolicy {
   id: string
   name: string
@@ -122,10 +151,25 @@ export interface SchedulePolicy {
   disabled_member_count: number
   problem_count: number
   next_run_at_ms?: number | null
+  capacity?: PolicyCapacityAssessment
   accounts: PolicyAccountState[]
 }
 
+export interface LiveRankingCandidate {
+  model: string
+  display_name: string
+  probability?: number | null
+  score?: number | null
+}
+
+export interface LiveRankingSummary {
+  mode: 'pending' | 'probability' | 'score' | 'not_model'
+  candidates: LiveRankingCandidate[]
+  note?: string | null
+}
+
 export interface ActiveCheckSummary {
+  slot?: number
   policy_id: string
   policy_name: string
   account_id: string
@@ -136,7 +180,10 @@ export interface ActiveCheckSummary {
   started_at: number
   attempts: number
   valid_samples: number
+  failed_attempts?: number
+  inflight?: string | null
   planned: number
+  live_ranking?: LiveRankingSummary | null
 }
 
 export interface ProblemAccount {
@@ -164,13 +211,15 @@ export interface ProblemAccount {
 }
 
 export interface ScheduleOverview {
-  settings: { retention_days: number }
+  settings: { retention_days: number; max_concurrency?: number; max_concurrency_limit?: number }
   storage: StorageStats
   groups: GroupOption[]
   accounts: ScheduleAccountOption[]
   keys: { id: string; name: string; enabled: boolean }[]
   policies: SchedulePolicy[]
   active_check: ActiveCheckSummary | null
+  active_checks?: ActiveCheckSummary[]
+  capacity_summary?: GlobalCapacityAssessment | null
   problem_accounts: ProblemAccount[]
 }
 

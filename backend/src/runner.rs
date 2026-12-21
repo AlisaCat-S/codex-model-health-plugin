@@ -5,10 +5,10 @@ use crate::{
     host,
     management::{self, excerpt},
     now_ms,
-    scheduler::{self, StepOutcome},
+    scheduler::{self, ScheduledTaskSet},
 };
 use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(120);
 const HANDOFF_MARGIN: Duration = Duration::from_secs(150);
@@ -83,24 +83,59 @@ pub(crate) async fn initialize(service: &Service, host: &HostClient) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn reconcile(service: &Service, host: &HostClient) -> Result<(), PluginFault> {
+pub(crate) async fn reconcile(service: &Arc<Service>, host: &HostClient) -> Result<(), PluginFault> {
     let result = cycle(service, host).await;
-    if let Err(error) = &result {
+    {
         let mut state = service.state.lock().await;
-        state.initialized = false;
-        state.recovery_reason = Some(excerpt(&format!(
-            "后台执行中断：{}；请确认后继续检测",
-            error.message
-        )));
+        state.in_flight_scheduled_slots.clear();
+        if let Err(error) = &result {
+            state.initialized = false;
+            state.recovery_reason = Some(excerpt(&format!(
+                "后台执行中断：{}；请确认后继续检测",
+                error.message
+            )));
+        }
     }
     result
 }
 
-async fn cycle(service: &Service, host: &HostClient) -> Result<(), PluginFault> {
+async fn drain_finished_slots(service: &Service, pending: &mut Vec<usize>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut state = service.state.lock().await;
+    for slot in pending.drain(..) {
+        state.in_flight_scheduled_slots.remove(&slot);
+    }
+}
+
+async fn cycle(service: &Arc<Service>, host: &HostClient) -> Result<(), PluginFault> {
     initialize(service, host).await?;
+    {
+        let mut state = service.state.lock().await;
+        state.in_flight_scheduled_slots.clear();
+        scheduler::recover_in_process_inflight_checks(host).await?;
+    }
+    let mut scheduled_tasks = ScheduledTaskSet::new();
+    let mut pending_finished_slots: Vec<usize> = Vec::new();
     loop {
+        while !scheduled_tasks.is_empty() && service.scheduled_holds_shared_lock() {
+            if let Some((slot, res)) = scheduled_tasks
+                .poll_until_released(|| service.scheduled_holds_shared_lock())
+                .await
+            {
+                pending_finished_slots.push(slot);
+                res?;
+            }
+        }
+        drain_finished_slots(service, &mut pending_finished_slots).await;
         let remaining = host.remaining_budget().unwrap_or_default();
         if remaining <= HANDOFF_MARGIN {
+            while let Some((slot, res)) = scheduled_tasks.next().await {
+                pending_finished_slots.push(slot);
+                res?;
+            }
+            drain_finished_slots(service, &mut pending_finished_slots).await;
             return Ok(());
         }
         // Notify retains an enqueue that arrives between reading state and waiting.
@@ -127,29 +162,38 @@ async fn cycle(service: &Service, host: &HostClient) -> Result<(), PluginFault> 
                 .map(|(r, _)| r.id.clone())
         };
         let Some(id) = next else {
-            let scheduled =
-                tokio::time::timeout(ATTEMPT_BUDGET, scheduler::step_if_due(service, host)).await;
-            let next_due_ms = match scheduled {
-                Ok(Ok(StepOutcome::RanWork)) => continue,
-                Ok(Ok(StepOutcome::Idle { next_due_ms })) => next_due_ms,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    return Err(PluginFault::new(
-                        ErrorCode::Timeout,
-                        "定时巡检单题执行达到 120 秒上限，等待状态恢复",
-                    ));
-                }
-            };
+            let outcome = scheduler::dispatch_due_checks(service, host, &mut scheduled_tasks).await?;
             // Also discover a committed enqueue if its page call was cancelled
             // immediately after the write, before it could send the local wake-up.
             let mut wait = (remaining - HANDOFF_MARGIN).min(Duration::from_secs(5));
-            if let Some(due_ms) = next_due_ms {
-                let until_due = due_ms.saturating_sub(now_ms()).max(100);
+            if let Some(due_ms) = outcome.next_due_ms {
+                let until_due = due_ms.saturating_sub(now_ms()).max(50);
                 wait = wait.min(Duration::from_millis(until_due));
             }
-            let _ = tokio::time::timeout(wait, service.wake.notified()).await;
+            if scheduled_tasks.is_empty() {
+                if outcome.spawned > 0 {
+                    continue;
+                }
+                let _ = tokio::time::timeout(wait, service.wake.notified()).await;
+            } else {
+                tokio::select! {
+                    Some((slot, res)) = scheduled_tasks.next() => {
+                        pending_finished_slots.push(slot);
+                        res?;
+                    }
+                    () = service.wake.notified() => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
             continue;
         };
+        if !scheduled_tasks.is_empty() {
+            if let Some((slot, res)) = scheduled_tasks.next().await {
+                pending_finished_slots.push(slot);
+                res?;
+            }
+            continue;
+        }
         let Ok(_execution) = service.execution.try_acquire() else {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;

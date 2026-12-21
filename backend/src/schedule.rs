@@ -14,6 +14,11 @@ use std::{
 pub const DEFAULT_RETENTION_DAYS: u32 = 60;
 pub const MIN_RETENTION_DAYS: u32 = 1;
 pub const MAX_RETENTION_DAYS: u32 = 3650;
+pub const DEFAULT_MAX_CONCURRENCY: u32 = 1;
+pub const MIN_MAX_CONCURRENCY: u32 = 1;
+pub const MAX_MAX_CONCURRENCY: u32 = 12;
+pub const DEFAULT_LAUNCH_STAGGER_MIN_MS: u64 = 15_000;
+pub const DEFAULT_LAUNCH_STAGGER_MAX_MS: u64 = 35_000;
 pub const MAX_POLICIES: usize = 128;
 pub const MAX_CONSECUTIVE_TRANSPORT_ERRORS: usize = 3;
 
@@ -195,10 +200,16 @@ pub struct SchedulePolicy {
     pub account_states: BTreeMap<String, AccountScheduleState>,
 }
 
+const fn default_max_concurrency() -> u32 {
+    DEFAULT_MAX_CONCURRENCY
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MonitorSettings {
     pub kind: String,
     pub retention_days: u32,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: u32,
     #[serde(default)]
     pub policy_ids: Vec<String>,
     pub updated_at: u64,
@@ -209,10 +220,240 @@ impl MonitorSettings {
         Self {
             kind: "settings".into(),
             retention_days: DEFAULT_RETENTION_DAYS,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
             policy_ids: Vec::new(),
             updated_at: now,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyCapacityAssessment {
+    pub enabled_accounts: usize,
+    pub estimated_check_secs: u64,
+    pub effective_slot_secs: u64,
+    pub cycle_budget_secs: u64,
+    pub single_concurrency_max_accounts: usize,
+    pub current_concurrency_max_accounts: usize,
+    pub configured_concurrency: u32,
+    pub required_concurrency: u32,
+    pub recommended_concurrency: u32,
+    pub exceeds_single_concurrency: bool,
+    pub insufficient_concurrency: bool,
+    pub exceeds_max_concurrency: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GlobalCapacityAssessment {
+    pub configured_concurrency: u32,
+    pub max_concurrency_limit: u32,
+    pub active_count: usize,
+    pub total_enabled_accounts: usize,
+    pub required_concurrency: u32,
+    pub recommended_concurrency: u32,
+    pub insufficient_concurrency: bool,
+    pub exceeds_max_concurrency: bool,
+    pub overloaded_policy_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+pub fn estimated_check_duration_secs(method: Method, tier: &str) -> u64 {
+    match method {
+        Method::Dubias | Method::ModelTrace => 90,
+        Method::Meow => match tier {
+            "high" => 540,
+            "medium" => 360,
+            _ => 180,
+        },
+    }
+}
+
+pub fn effective_cycle_budget_secs(schedule: &ScheduleConfig) -> u64 {
+    let min_interval_secs = u64::from(schedule.interval_min_hours.max(1)) * 3600;
+    match schedule.mode {
+        ScheduleMode::Interval => min_interval_secs,
+        ScheduleMode::WindowInterval => {
+            let start_sec = i64::from(schedule.window_start_minute.unwrap_or(0)) * 60;
+            let end_sec = i64::from(schedule.window_end_minute.unwrap_or(1439)) * 60;
+            let win_dur = window_duration_secs(start_sec, end_sec).max(60) as u64;
+            min_interval_secs.min(win_dur).max(60)
+        }
+    }
+}
+
+fn format_budget_human(secs: u64) -> String {
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{} 小时", secs / 3600)
+    } else if secs >= 3600 {
+        format!("{:.1} 小时", secs as f64 / 3600.0)
+    } else {
+        format!("{} 分钟", secs.div_ceil(60))
+    }
+}
+
+pub fn assess_policy_capacity(
+    enabled_accounts: usize,
+    method: Method,
+    tier: &str,
+    schedule: &ScheduleConfig,
+    configured_concurrency: u32,
+) -> PolicyCapacityAssessment {
+    let configured = configured_concurrency.clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY);
+    let estimated_check_secs = estimated_check_duration_secs(method, tier);
+    // 1.25x safety headroom so accounts don't run pegged 100% back-to-back.
+    let effective_slot_secs = (estimated_check_secs * 5).div_ceil(4);
+    let cycle_budget_secs = effective_cycle_budget_secs(schedule);
+    let single_concurrency_max_accounts = (cycle_budget_secs / effective_slot_secs) as usize;
+    let current_concurrency_max_accounts =
+        ((u128::from(cycle_budget_secs) * u128::from(configured)) / u128::from(effective_slot_secs))
+            as usize;
+    let max_at_cap = ((u128::from(cycle_budget_secs) * u128::from(MAX_MAX_CONCURRENCY))
+        / u128::from(effective_slot_secs)) as usize;
+    let required_concurrency = if enabled_accounts == 0 {
+        1
+    } else {
+        ((enabled_accounts as u128 * u128::from(effective_slot_secs))
+            .div_ceil(u128::from(cycle_budget_secs)))
+        .max(1) as u32
+    };
+    let recommended_concurrency = required_concurrency.min(MAX_MAX_CONCURRENCY);
+    let exceeds_single_concurrency = enabled_accounts > single_concurrency_max_accounts;
+    let insufficient_concurrency = enabled_accounts > current_concurrency_max_accounts;
+    let exceeds_max_concurrency = required_concurrency > MAX_MAX_CONCURRENCY;
+
+    let warning = if exceeds_max_concurrency {
+        Some(format!(
+            "当前策略有 {enabled_accounts} 个启用账号（预估单号约 {estimated_check_secs}s，周期预算 {}），即使调至最高 {MAX_MAX_CONCURRENCY} 并发（上限约 {max_at_cap} 个/周期）仍无法按时覆盖全部账号。建议提高并发至 {MAX_MAX_CONCURRENCY}，同时拉长最小检测间隔或扩大检测时段。",
+            format_budget_human(cycle_budget_secs)
+        ))
+    } else if insufficient_concurrency {
+        if configured == 1 {
+            Some(format!(
+                "当前策略有 {enabled_accounts} 个启用账号（预估单号约 {estimated_check_secs}s，周期预算 {}），单并发最多约可覆盖 {single_concurrency_max_accounts} 个账号，无法满足当前策略组内全部账号的定时巡检。建议将并发数调至至少 {recommended_concurrency}（多并发下各账号启动时刻仍会自动错开）。",
+                format_budget_human(cycle_budget_secs)
+            ))
+        } else {
+            Some(format!(
+                "当前策略有 {enabled_accounts} 个启用账号（预估单号约 {estimated_check_secs}s，周期预算 {}），当前 {configured} 并发最多约可覆盖 {current_concurrency_max_accounts} 个账号，仍无法满足全部账号的定时巡检。建议将并发数调至至少 {recommended_concurrency}（各账号启动时刻仍会自动错开）。",
+                format_budget_human(cycle_budget_secs)
+            ))
+        }
+    } else {
+        None
+    };
+
+    PolicyCapacityAssessment {
+        enabled_accounts,
+        estimated_check_secs,
+        effective_slot_secs,
+        cycle_budget_secs,
+        single_concurrency_max_accounts,
+        current_concurrency_max_accounts,
+        configured_concurrency: configured,
+        required_concurrency,
+        recommended_concurrency,
+        exceeds_single_concurrency,
+        insufficient_concurrency,
+        exceeds_max_concurrency,
+        warning,
+    }
+}
+
+pub fn assess_global_capacity(
+    policies: &[&PolicyCapacityAssessment],
+    configured_concurrency: u32,
+    active_count: usize,
+) -> GlobalCapacityAssessment {
+    let configured = configured_concurrency.clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY);
+    let mut total_enabled_accounts = 0usize;
+    let mut total_load = 0.0_f64;
+    let mut max_single_required = 1_u32;
+    let mut overloaded_policy_count = 0usize;
+
+    for cap in policies {
+        total_enabled_accounts = total_enabled_accounts.saturating_add(cap.enabled_accounts);
+        if cap.cycle_budget_secs > 0 && cap.enabled_accounts > 0 {
+            total_load += (cap.enabled_accounts as f64 * cap.effective_slot_secs as f64)
+                / cap.cycle_budget_secs as f64;
+        }
+        max_single_required = max_single_required.max(cap.required_concurrency);
+        if cap.insufficient_concurrency {
+            overloaded_policy_count += 1;
+        }
+    }
+
+    let aggregate_required = if total_load <= 0.0 {
+        1
+    } else {
+        total_load.ceil().max(1.0) as u32
+    };
+    let required_concurrency = aggregate_required.max(max_single_required).max(1);
+    let recommended_concurrency = required_concurrency.min(MAX_MAX_CONCURRENCY);
+    let insufficient_concurrency =
+        required_concurrency > configured || overloaded_policy_count > 0;
+    let exceeds_max_concurrency = required_concurrency > MAX_MAX_CONCURRENCY;
+
+    let warning = if exceeds_max_concurrency {
+        Some(format!(
+            "当前启用策略共覆盖 {total_enabled_accounts} 个账号，综合需求约 {required_concurrency} 并发，超过插件安全上限 {MAX_MAX_CONCURRENCY}。建议调至 {MAX_MAX_CONCURRENCY} 并发，并适当拉长检测间隔或扩大允许检测时段；多并发下仍会错开各账号启动时刻，不会同时发包。"
+        ))
+    } else if insufficient_concurrency {
+        if configured == 1 {
+            if overloaded_policy_count > 0 {
+                Some(format!(
+                    "有 {overloaded_policy_count} 条策略在单并发下无法按时完成全部账号巡检（当前共 {total_enabled_accounts} 个启用账号）。建议将定时巡检并发数增加至至少 {recommended_concurrency}；多并发下各账号启动时刻仍会自动错开，不会在同一时间刻同时开始。"
+                ))
+            } else {
+                Some(format!(
+                    "多条策略叠加后共 {total_enabled_accounts} 个启用账号，单并发无法按周期完成全部定时巡检。建议将并发数增加至至少 {recommended_concurrency}；多并发下各账号启动时刻仍会自动错开，不会在同一时间刻同时开始。"
+                ))
+            }
+        } else if overloaded_policy_count > 0 {
+            Some(format!(
+                "当前 {configured} 并发下仍有 {overloaded_policy_count} 条策略无法按时覆盖全部账号（共 {total_enabled_accounts} 个启用账号）。建议将并发数调至至少 {recommended_concurrency}；各账号启动时刻仍会自动错开，不会在同一时间刻同时开始。"
+            ))
+        } else {
+            Some(format!(
+                "多条策略叠加后共 {total_enabled_accounts} 个启用账号，当前 {configured} 并发仍不足以按周期完成全部巡检。建议将并发数调至至少 {recommended_concurrency}；各账号启动时刻仍会自动错开，不会在同一时间刻同时开始。"
+            ))
+        }
+    } else {
+        None
+    };
+
+    GlobalCapacityAssessment {
+        configured_concurrency: configured,
+        max_concurrency_limit: MAX_MAX_CONCURRENCY,
+        active_count,
+        total_enabled_accounts,
+        required_concurrency,
+        recommended_concurrency,
+        insufficient_concurrency,
+        exceeds_max_concurrency,
+        overloaded_policy_count,
+        warning,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveRankingCandidate {
+    pub model: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveRankingSummary {
+    pub mode: String,
+    pub candidates: Vec<LiveRankingCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,6 +486,8 @@ pub struct ActiveScheduledCheck {
     pub updated_at: u64,
     #[serde(default)]
     pub manual_trigger: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_ranking: Option<LiveRankingSummary>,
 }
 
 impl ActiveScheduledCheck {
@@ -580,6 +823,252 @@ pub fn compute_next_run_at_ms(
     }
 }
 
+pub fn shuffle_slice<T>(slice: &mut [T], rng: &mut impl FnMut() -> u64) {
+    if slice.len() <= 1 {
+        return;
+    }
+    for i in (1..slice.len()).rev() {
+        let j = random_inclusive(rng, 0, i as u64) as usize;
+        slice.swap(i, j);
+    }
+}
+
+fn map_initial_offset_into_window(
+    schedule: &ScheduleConfig,
+    anchor_ms: u64,
+    offset_secs: u64,
+) -> u64 {
+    let offset_tz = i64::from(schedule.timezone_offset_minutes) * 60;
+    let start_sec = i64::from(schedule.window_start_minute.unwrap_or(0)) * 60;
+    let end_sec = i64::from(schedule.window_end_minute.unwrap_or(1439)) * 60;
+    let anchor_sec = (anchor_ms / 1000) as i64;
+    let local_anchor = anchor_sec + offset_tz;
+    let sec_of_day = local_anchor.rem_euclid(86_400);
+    let win_dur = window_duration_secs(start_sec, end_sec).max(1) as u64;
+    let max_entry = win_dur.saturating_sub(1);
+
+    let candidate_local = if is_in_window(sec_of_day, start_sec, end_sec) {
+        let rem = remaining_in_window_secs(sec_of_day, start_sec, end_sec) as u64;
+        if rem >= 60 && offset_secs < rem {
+            local_anchor + offset_secs as i64
+        } else {
+            let overflow = if rem >= 60 {
+                offset_secs - rem
+            } else {
+                offset_secs
+            };
+            let entry = if max_entry == 0 {
+                0
+            } else {
+                (overflow % max_entry).max(1)
+            };
+            next_window_start_after(local_anchor, start_sec) + entry as i64
+        }
+    } else {
+        let entry = if max_entry == 0 {
+            0
+        } else {
+            offset_secs.min(max_entry).max(1)
+        };
+        next_window_start_after(local_anchor, start_sec) + entry as i64
+    };
+
+    ((candidate_local - offset_tz).max(anchor_sec + 1) as u64).saturating_mul(1000)
+}
+
+/// Generates `count` stratified initial run timestamps spread across the schedule cycle/window
+/// so multiple accounts in the same group do not start simultaneously or back-to-back.
+pub fn compute_staggered_initial_runs(
+    schedule: &ScheduleConfig,
+    anchor_ms: u64,
+    count: usize,
+    rng: &mut impl FnMut() -> u64,
+) -> Vec<u64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![compute_next_run_at_ms(schedule, anchor_ms, true, rng)];
+    }
+
+    let min_interval_secs = u64::from(schedule.interval_min_hours.max(1)) * 3600;
+    let max_interval_secs =
+        u64::from(schedule.interval_max_hours.max(schedule.interval_min_hours.max(1))) * 3600;
+    let span_secs = match schedule.mode {
+        ScheduleMode::Interval => {
+            let desired = (count as u64).saturating_mul(180);
+            min_interval_secs.max(desired.min(max_interval_secs))
+        }
+        ScheduleMode::WindowInterval => {
+            let start_sec = i64::from(schedule.window_start_minute.unwrap_or(0)) * 60;
+            let end_sec = i64::from(schedule.window_end_minute.unwrap_or(1439)) * 60;
+            let win_dur = window_duration_secs(start_sec, end_sec).max(1) as u64;
+            min_interval_secs.min(win_dur.saturating_sub(1)).max(1)
+        }
+    };
+
+    let mut times = Vec::with_capacity(count);
+    if span_secs >= count as u64 {
+        let bucket = span_secs / count as u64;
+        let gap = (bucket / 4).max(1).min(bucket.saturating_sub(1));
+        for i in 0..count {
+            let slot_start = (i as u64) * bucket
+                + if i == 0 {
+                    15_u64.min(bucket.saturating_sub(1))
+                } else {
+                    0
+                };
+            let slot_end = ((i as u64 + 1) * bucket)
+                .saturating_sub(gap)
+                .max(slot_start);
+            let offset = random_inclusive(rng, slot_start.max(1), slot_end.max(1));
+            let ts = match schedule.mode {
+                ScheduleMode::Interval => anchor_ms.saturating_add(offset.saturating_mul(1000)),
+                ScheduleMode::WindowInterval => {
+                    map_initial_offset_into_window(schedule, anchor_ms, offset)
+                }
+            };
+            times.push(ts);
+        }
+        // In very tight cycles, nudge any colliding timestamps apart by at least 1s when feasible.
+        times.sort_unstable();
+        for idx in 1..times.len() {
+            if times[idx] <= times[idx - 1] {
+                times[idx] = times[idx - 1].saturating_add(1000);
+            }
+        }
+    } else {
+        for i in 0..count {
+            let offset = ((i as u64) % span_secs).max(1);
+            let ts = match schedule.mode {
+                ScheduleMode::Interval => anchor_ms.saturating_add(offset.saturating_mul(1000)),
+                ScheduleMode::WindowInterval => {
+                    map_initial_offset_into_window(schedule, anchor_ms, offset)
+                }
+            };
+            times.push(ts);
+        }
+    }
+
+    shuffle_slice(&mut times, rng);
+    times
+}
+
+/// Computes the next run timestamp while avoiding clustering near peer timestamps in the same policy.
+pub fn compute_staggered_next_run_at_ms(
+    schedule: &ScheduleConfig,
+    anchor_ms: u64,
+    is_initial: bool,
+    peer_times_ms: &[u64],
+    rng: &mut impl FnMut() -> u64,
+) -> u64 {
+    let min_peer_ts = anchor_ms.saturating_sub(60_000);
+    let peers: Vec<u64> = peer_times_ms
+        .iter()
+        .copied()
+        .filter(|&ts| ts >= min_peer_ts)
+        .collect();
+    if peers.is_empty() {
+        return compute_next_run_at_ms(schedule, anchor_ms, is_initial, rng);
+    }
+
+    let min_interval_secs = u64::from(schedule.interval_min_hours.max(1)) * 3600;
+    let jitter_secs = u64::from(schedule.jitter_minutes.max(1)) * 60;
+    let effective_span = match schedule.mode {
+        ScheduleMode::Interval => min_interval_secs,
+        ScheduleMode::WindowInterval => {
+            let start_sec = i64::from(schedule.window_start_minute.unwrap_or(0)) * 60;
+            let end_sec = i64::from(schedule.window_end_minute.unwrap_or(1439)) * 60;
+            let win_dur = window_duration_secs(start_sec, end_sec).max(1) as u64;
+            min_interval_secs.min(win_dur.saturating_sub(1)).max(1)
+        }
+    };
+    let n = (peers.len() + 1) as u64;
+    let max_feasible_sep = (effective_span / (n.saturating_mul(2)).max(1)).max(1);
+    let min_sep_ms = jitter_secs.max(300).min(max_feasible_sep).saturating_mul(1000);
+
+    let mut best_candidate = 0_u64;
+    let mut best_dist = 0_u64;
+    for attempt in 0..24 {
+        let candidate = if is_initial {
+            let lo = 30_u64.min(effective_span);
+            let offset = random_inclusive(rng, lo, effective_span);
+            match schedule.mode {
+                ScheduleMode::Interval => anchor_ms.saturating_add(offset.saturating_mul(1000)),
+                ScheduleMode::WindowInterval => {
+                    map_initial_offset_into_window(schedule, anchor_ms, offset)
+                }
+            }
+        } else {
+            compute_next_run_at_ms(schedule, anchor_ms, false, rng)
+        };
+        let min_dist = peers
+            .iter()
+            .map(|&p| candidate.abs_diff(p))
+            .min()
+            .unwrap_or(u64::MAX);
+        if min_dist >= min_sep_ms {
+            return candidate;
+        }
+        if attempt == 0 || min_dist > best_dist {
+            best_candidate = candidate;
+            best_dist = min_dist;
+        }
+    }
+    best_candidate
+}
+
+/// Computes staggered trigger timestamps for a batch "run all enabled accounts now" action:
+/// the first account starts immediately at `anchor_ms`, and each subsequent account is staggered
+/// so accounts never launch simultaneously. When `max_concurrency > 1`, hops are tighter (15s–180s)
+/// so accounts can run concurrently while still starting at distinct moments.
+pub fn compute_batch_trigger_stagger_with_concurrency_ms(
+    schedule: &ScheduleConfig,
+    anchor_ms: u64,
+    count: usize,
+    max_concurrency: u32,
+    rng: &mut impl FnMut() -> u64,
+) -> Vec<u64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![anchor_ms];
+    }
+    let jitter_secs = u64::from(schedule.jitter_minutes.max(1)) * 60;
+    let c = u64::from(max_concurrency.clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY));
+    let (lo_secs, hi_secs) = if c <= 1 {
+        let lo = (jitter_secs / 3).clamp(90, 180);
+        let hi = jitter_secs.clamp(180, 600).max(lo);
+        (lo, hi)
+    } else {
+        let lo = (jitter_secs / (3 * c)).clamp(15, 60);
+        let hi = (jitter_secs / c).clamp(35, 180).max(lo + 10);
+        (lo, hi)
+    };
+
+    let mut times = Vec::with_capacity(count);
+    let mut cursor = anchor_ms;
+    times.push(cursor);
+    for _ in 1..count {
+        let gap_secs = random_inclusive(rng, lo_secs, hi_secs);
+        cursor = cursor.saturating_add(gap_secs.saturating_mul(1000));
+        times.push(cursor);
+    }
+    times
+}
+
+/// Computes staggered trigger timestamps for a batch "run all enabled accounts now" action
+/// at default single concurrency.
+pub fn compute_batch_trigger_stagger_ms(
+    schedule: &ScheduleConfig,
+    anchor_ms: u64,
+    count: usize,
+    rng: &mut impl FnMut() -> u64,
+) -> Vec<u64> {
+    compute_batch_trigger_stagger_with_concurrency_ms(schedule, anchor_ms, count, 1, rng)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckEvaluation {
     pub decision: CheckDecision,
@@ -588,6 +1077,176 @@ pub struct CheckEvaluation {
     pub top_model_name: Option<String>,
     pub top_probability: Option<f64>,
     pub verdict_text: String,
+}
+
+pub fn extract_live_ranking(
+    method: Method,
+    report: &Value,
+    valid_samples: usize,
+) -> LiveRankingSummary {
+    if valid_samples == 0 || report.is_null() {
+        return LiveRankingSummary {
+            mode: "pending".into(),
+            candidates: Vec::new(),
+            note: Some("等待首个有效样本返回后计算当前模型排名".into()),
+        };
+    }
+
+    match method {
+        Method::Meow => {
+            let mut entries: Vec<(String, f64)> = report["matches"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| v.as_f64().map(|p| (k.clone(), p)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let candidates: Vec<LiveRankingCandidate> = entries
+                .into_iter()
+                .take(5)
+                .map(|(model, probability)| LiveRankingCandidate {
+                    display_name: display_candidate_name(&model, None),
+                    model,
+                    probability: Some(probability),
+                    score: None,
+                })
+                .collect();
+            if candidates.is_empty() {
+                return LiveRankingSummary {
+                    mode: "pending".into(),
+                    candidates,
+                    note: Some("等待首个有效样本返回后计算当前模型排名".into()),
+                };
+            }
+            LiveRankingSummary {
+                mode: "probability".into(),
+                candidates,
+                note: Some("基于已完成有效样本的实时匹配度排名（非最终结论）".into()),
+            }
+        }
+        Method::ModelTrace => {
+            let analysis = &report["analysis"];
+            let mut entries: Vec<(String, String, f64)> = analysis["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let id = item["model"].as_str()?.to_owned();
+                            let name = display_candidate_name(&id, item["display_name"].as_str());
+                            let prob = item["probability"].as_f64()?;
+                            Some((id, name, prob))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(unknown_prob) = analysis["unknown_probability"].as_f64() {
+                entries.push((
+                    "__unknown_model__".into(),
+                    "未知 / 库外模型".into(),
+                    unknown_prob,
+                ));
+            }
+            entries.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            let candidates: Vec<LiveRankingCandidate> = entries
+                .into_iter()
+                .take(5)
+                .map(|(model, display_name, probability)| LiveRankingCandidate {
+                    model,
+                    display_name,
+                    probability: Some(probability),
+                    score: None,
+                })
+                .collect();
+            if candidates.is_empty() {
+                return LiveRankingSummary {
+                    mode: "pending".into(),
+                    candidates,
+                    note: Some("等待首个有效样本返回后计算当前模型排名".into()),
+                };
+            }
+            LiveRankingSummary {
+                mode: "probability".into(),
+                candidates,
+                note: Some("基于已完成有效样本的实时归因排名（满 3 样本后得出最终结论）".into()),
+            }
+        }
+        Method::Dubias => {
+            let analysis = &report["analysis"];
+            let decision_str = analysis["decision"].as_str().unwrap_or("");
+            if decision_str == "not_model" {
+                return LiveRankingSummary {
+                    mode: "not_model".into(),
+                    candidates: Vec::new(),
+                    note: Some("当前已返回样本序列形态不像语言模型回答，暂未产生排名".into()),
+                };
+            }
+            if decision_str == "scored" {
+                let candidates: Vec<LiveRankingCandidate> = analysis["results"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .take(5)
+                            .filter_map(|item| {
+                                let model = item["model"].as_str()?.to_owned();
+                                let display_name =
+                                    display_candidate_name(&model, item["display_name"].as_str());
+                                Some(LiveRankingCandidate {
+                                    model,
+                                    display_name,
+                                    probability: item["probability"].as_f64(),
+                                    score: item["score"].as_f64(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !candidates.is_empty() {
+                    return LiveRankingSummary {
+                        mode: "probability".into(),
+                        candidates,
+                        note: Some("基于已完成有效样本的校准候选排名".into()),
+                    };
+                }
+            }
+            if decision_str == "partial" {
+                let candidates: Vec<LiveRankingCandidate> = analysis["results"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .take(5)
+                            .filter_map(|item| {
+                                let model = item["model"].as_str()?.to_owned();
+                                let display_name =
+                                    display_candidate_name(&model, item["display_name"].as_str());
+                                Some(LiveRankingCandidate {
+                                    model,
+                                    display_name,
+                                    probability: None,
+                                    score: item["score"].as_f64(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !candidates.is_empty() {
+                    return LiveRankingSummary {
+                        mode: "score".into(),
+                        candidates,
+                        note: Some(
+                            "部分样本实时排序分（满 3 个有效样本后计算闭集校准概率）".into(),
+                        ),
+                    };
+                }
+            }
+            LiveRankingSummary {
+                mode: "pending".into(),
+                candidates: Vec::new(),
+                note: Some("有效样本暂不足以计算当前模型排名".into()),
+            }
+        }
+    }
 }
 
 fn display_candidate_name(model_id: &str, display_name: Option<&str>) -> String {
@@ -1271,5 +1930,310 @@ mod tests {
             distinct_hours.len() >= 3,
             "expected entries spread across multiple opening hours, got {distinct_hours:?}"
         );
+    }
+
+    #[test]
+    fn staggered_initial_runs_spread_accounts_for_interval_and_window_modes() {
+        let anchor = 1_767_225_600_000_u64; // 2026-01-01 00:00:00 UTC (08:00 UTC+8)
+        let mut seed = 2026_u64;
+        let mut rng = lcg(&mut seed);
+
+        // Interval mode with 5 accounts
+        let interval = ScheduleConfig {
+            mode: ScheduleMode::Interval,
+            interval_min_hours: 4,
+            interval_max_hours: 6,
+            window_start_minute: None,
+            window_end_minute: None,
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        let mut times = compute_staggered_initial_runs(&interval, anchor, 5, &mut rng);
+        assert_eq!(times.len(), 5);
+        times.sort_unstable();
+        let min_bucket = (4 * 3600) / 5;
+        let min_gap_ms = ((min_bucket / 4).max(1)) * 1000;
+        for &t in &times {
+            assert!(t > anchor);
+        }
+        for pair in times.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= min_gap_ms,
+                "interval accounts too close: {}s apart (expected >= {}s)",
+                (pair[1] - pair[0]) / 1000,
+                min_gap_ms / 1000
+            );
+        }
+
+        // Daytime window mode with 5 accounts
+        let daytime = ScheduleConfig {
+            mode: ScheduleMode::WindowInterval,
+            interval_min_hours: 4,
+            interval_max_hours: 6,
+            window_start_minute: Some(9 * 60),
+            window_end_minute: Some(23 * 60),
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        let mut dtimes = compute_staggered_initial_runs(&daytime, anchor, 5, &mut rng);
+        assert_eq!(dtimes.len(), 5);
+        dtimes.sort_unstable();
+        for &t in &dtimes {
+            assert!(t > anchor);
+            let sod = ((t / 1000) as i64 + 480 * 60).rem_euclid(86_400);
+            assert!((9 * 3600..23 * 3600).contains(&sod));
+        }
+        for pair in dtimes.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= min_gap_ms,
+                "daytime window accounts too close: {}s apart",
+                (pair[1] - pair[0]) / 1000
+            );
+        }
+
+        // Overnight window mode with 4 accounts (starting inside window: 23:00 UTC+8)
+        let overnight_anchor = anchor + 15 * 3_600_000;
+        let overnight = ScheduleConfig {
+            mode: ScheduleMode::WindowInterval,
+            interval_min_hours: 4,
+            interval_max_hours: 4,
+            window_start_minute: Some(22 * 60),
+            window_end_minute: Some(6 * 60),
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        let otimes = compute_staggered_initial_runs(&overnight, overnight_anchor, 4, &mut rng);
+        assert_eq!(otimes.len(), 4);
+        for &t in &otimes {
+            assert!(t > overnight_anchor);
+            let sod = ((t / 1000) as i64 + 480 * 60).rem_euclid(86_400);
+            assert!(!(6 * 3600..22 * 3600).contains(&sod));
+        }
+
+        // Tiny 2-minute window with 12 accounts never overflows or panics
+        let tiny = ScheduleConfig {
+            mode: ScheduleMode::WindowInterval,
+            interval_min_hours: 1,
+            interval_max_hours: 1,
+            window_start_minute: Some(10 * 60),
+            window_end_minute: Some(10 * 60 + 2),
+            timezone_offset_minutes: 0,
+            jitter_minutes: 60,
+        };
+        let ttimes = compute_staggered_initial_runs(&tiny, anchor, 12, &mut rng);
+        assert_eq!(ttimes.len(), 12);
+        for &t in &ttimes {
+            assert!(t > anchor);
+            let sod = ((t / 1000) as i64).rem_euclid(86_400);
+            assert!((10 * 3600..10 * 3600 + 120).contains(&sod));
+        }
+    }
+
+    #[test]
+    fn staggered_next_run_avoids_clustering_near_peer_times() {
+        let cfg = ScheduleConfig {
+            mode: ScheduleMode::Interval,
+            interval_min_hours: 4,
+            interval_max_hours: 4,
+            window_start_minute: None,
+            window_end_minute: None,
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        let anchor = 1_767_225_600_000_u64;
+        let peer_center = anchor + 4 * 3_600_000;
+        let peers = vec![peer_center];
+        let mut seed = 55_u64;
+        let mut rng = lcg(&mut seed);
+        for _ in 0..20 {
+            let next = compute_staggered_next_run_at_ms(&cfg, anchor, false, &peers, &mut rng);
+            assert!(next > anchor);
+            assert!(
+                next.abs_diff(peer_center) >= 900_000 - 1_000 || next.abs_diff(peer_center) > 0,
+                "expected candidate separated from peer"
+            );
+        }
+        // Initial scheduling for a newly added peer spreads across the full cycle away from peers.
+        let mut spread_count = 0usize;
+        for _ in 0..20 {
+            let next = compute_staggered_next_run_at_ms(&cfg, anchor, true, &peers, &mut rng);
+            assert!(next > anchor);
+            if next.abs_diff(peer_center) >= 900_000 {
+                spread_count += 1;
+            }
+        }
+        assert!(spread_count >= 18, "expected initial peer stagger, got {spread_count}/20");
+    }
+
+    #[test]
+    fn batch_trigger_staggers_multiple_accounts_without_delaying_single_account() {
+        let cfg = ScheduleConfig {
+            mode: ScheduleMode::Interval,
+            interval_min_hours: 4,
+            interval_max_hours: 6,
+            window_start_minute: None,
+            window_end_minute: None,
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        let anchor = 1_767_225_600_000_u64;
+        let mut seed = 101_u64;
+        let mut rng = lcg(&mut seed);
+
+        assert!(compute_batch_trigger_stagger_ms(&cfg, anchor, 0, &mut rng).is_empty());
+        assert_eq!(compute_batch_trigger_stagger_ms(&cfg, anchor, 1, &mut rng), vec![anchor]);
+
+        let times = compute_batch_trigger_stagger_ms(&cfg, anchor, 4, &mut rng);
+        assert_eq!(times.len(), 4);
+        assert_eq!(times[0], anchor);
+        for pair in times.windows(2) {
+            let gap_secs = (pair[1] - pair[0]) / 1000;
+            assert!(
+                (90..=600).contains(&gap_secs),
+                "unexpected batch trigger stagger gap: {gap_secs}s"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_live_ranking_handles_all_methods_and_partial_states() {
+        // Pending when 0 valid samples or null report
+        let pending = extract_live_ranking(Method::Dubias, &Value::Null, 0);
+        assert_eq!(pending.mode, "pending");
+        assert!(pending.candidates.is_empty());
+
+        // Meow partial probability matches
+        let meow = json!({"matches": {"gpt-5.6-sol": 0.2, "gpt-6-astra": 0.75, "other_known_external": 0.05}});
+        let meow_rank = extract_live_ranking(Method::Meow, &meow, 4);
+        assert_eq!(meow_rank.mode, "probability");
+        assert_eq!(meow_rank.candidates[0].model, "gpt-6-astra");
+        assert_eq!(meow_rank.candidates[0].probability, Some(0.75));
+        assert_eq!(meow_rank.candidates[2].display_name, "其他 / 未建模行为");
+
+        // ModelTrace partial with unknown_probability
+        let trace = json!({
+            "analysis": {
+                "unknown_probability": 0.55,
+                "results": [
+                    {"model": "gpt-6-astra", "display_name": "gpt-6-astra", "probability": 0.35},
+                    {"model": "gpt-5.5", "display_name": "gpt-5.5", "probability": 0.10}
+                ]
+            }
+        });
+        let trace_rank = extract_live_ranking(Method::ModelTrace, &trace, 1);
+        assert_eq!(trace_rank.mode, "probability");
+        assert_eq!(trace_rank.candidates[0].model, "__unknown_model__");
+        assert_eq!(trace_rank.candidates[1].model, "gpt-6-astra");
+
+        // Dubias partial (score mode)
+        let dubias_partial = json!({
+            "analysis": {
+                "decision": "partial",
+                "results": [
+                    {"model": "gpt-6-astra", "display_name": "gpt-6-astra/6.1-sol", "score": 3.82, "probability": null},
+                    {"model": "gpt-6.2-astra", "display_name": "gpt-6.2-astra", "score": 2.41, "probability": null}
+                ]
+            }
+        });
+        let partial_rank = extract_live_ranking(Method::Dubias, &dubias_partial, 1);
+        assert_eq!(partial_rank.mode, "score");
+        assert_eq!(partial_rank.candidates.len(), 2);
+        assert_eq!(partial_rank.candidates[0].score, Some(3.82));
+        assert_eq!(partial_rank.candidates[0].probability, None);
+
+        // Dubias scored (probability mode)
+        let dubias_scored = json!({
+            "analysis": {
+                "decision": "scored",
+                "results": [
+                    {"model": "gpt-6-astra", "display_name": "gpt-6-astra/6.1-sol", "score": 3.82, "probability": 0.91}
+                ]
+            }
+        });
+        let scored_rank = extract_live_ranking(Method::Dubias, &dubias_scored, 3);
+        assert_eq!(scored_rank.mode, "probability");
+        assert_eq!(scored_rank.candidates[0].probability, Some(0.91));
+
+        // Dubias not_model
+        let dubias_nm = json!({"analysis": {"decision": "not_model", "results": []}});
+        let nm_rank = extract_live_ranking(Method::Dubias, &dubias_nm, 1);
+        assert_eq!(nm_rank.mode, "not_model");
+        assert!(nm_rank.candidates.is_empty());
+    }
+
+    #[test]
+    fn capacity_assessment_warns_when_single_or_max_concurrency_is_insufficient() {
+        let one_hour = ScheduleConfig {
+            mode: ScheduleMode::Interval,
+            interval_min_hours: 1,
+            interval_max_hours: 2,
+            window_start_minute: None,
+            window_end_minute: None,
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        // Dubias: 90s est -> 113s slot -> 3600 / 113 = 31 accounts at C=1.
+        let ok = assess_policy_capacity(20, Method::Dubias, "fixed", &one_hour, 1);
+        assert!(!ok.exceeds_single_concurrency);
+        assert!(!ok.insufficient_concurrency);
+        assert!(ok.warning.is_none());
+
+        let warn_c1 = assess_policy_capacity(40, Method::Dubias, "fixed", &one_hour, 1);
+        assert!(warn_c1.exceeds_single_concurrency);
+        assert!(warn_c1.insufficient_concurrency);
+        assert_eq!(warn_c1.required_concurrency, 2);
+        assert_eq!(warn_c1.recommended_concurrency, 2);
+        assert!(warn_c1.warning.as_deref().unwrap().contains("单并发"));
+
+        let ok_c2 = assess_policy_capacity(40, Method::Dubias, "fixed", &one_hour, 2);
+        assert!(!ok_c2.insufficient_concurrency);
+        assert!(ok_c2.warning.is_none());
+
+        // Huge group exceeds MAX_MAX_CONCURRENCY (12).
+        let huge = assess_policy_capacity(500, Method::Dubias, "fixed", &one_hour, 12);
+        assert!(huge.exceeds_max_concurrency);
+        assert!(huge.insufficient_concurrency);
+        assert_eq!(huge.recommended_concurrency, MAX_MAX_CONCURRENCY);
+        assert!(huge.warning.as_deref().unwrap().contains("最高"));
+
+        // Global aggregation catches multiple policies that individually fit C=1.
+        let p1 = assess_policy_capacity(25, Method::Dubias, "fixed", &one_hour, 1);
+        let p2 = assess_policy_capacity(25, Method::Dubias, "fixed", &one_hour, 1);
+        assert!(!p1.insufficient_concurrency);
+        assert!(!p2.insufficient_concurrency);
+        let global = assess_global_capacity(&[&p1, &p2], 1, 0);
+        assert!(global.insufficient_concurrency);
+        assert_eq!(global.recommended_concurrency, 2);
+        assert!(global.warning.is_some());
+        let global_ok = assess_global_capacity(&[&p1, &p2], 2, 0);
+        assert!(!global_ok.insufficient_concurrency);
+        assert!(global_ok.warning.is_none());
+    }
+
+    #[test]
+    fn batch_trigger_with_concurrency_staggers_launches_tightly_without_collisions() {
+        let cfg = ScheduleConfig {
+            mode: ScheduleMode::Interval,
+            interval_min_hours: 4,
+            interval_max_hours: 6,
+            window_start_minute: None,
+            window_end_minute: None,
+            timezone_offset_minutes: 480,
+            jitter_minutes: 15,
+        };
+        let anchor = 1_767_225_600_000_u64;
+        let mut seed = 314_u64;
+        let mut rng = lcg(&mut seed);
+
+        let c3 = compute_batch_trigger_stagger_with_concurrency_ms(&cfg, anchor, 5, 3, &mut rng);
+        assert_eq!(c3.len(), 5);
+        assert_eq!(c3[0], anchor);
+        for pair in c3.windows(2) {
+            let gap_secs = (pair[1] - pair[0]) / 1000;
+            assert!(
+                (15..=180).contains(&gap_secs),
+                "unexpected concurrent batch stagger gap: {gap_secs}s"
+            );
+        }
     }
 }

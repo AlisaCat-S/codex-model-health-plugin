@@ -22,6 +22,9 @@ const {
   overviewLogSnapshot,
   loadedLogsSnapshot,
   shouldRefreshLogsAfterOverview,
+  formatLiveCandidateMetric,
+  activeCheckPollDelayMs,
+  estimatePolicyCapacity,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 test('formatBytes formats bytes, kilobytes, and megabytes cleanly', () => {
@@ -191,4 +194,52 @@ test('SchedulePanel uses valid UI theme tokens without legacy cp namespace', () 
   for (const [, name] of panelSource.matchAll(/var\((--z-[\w-]+)/gu)) {
     assert.ok(name in variables, `SchedulePanel.vue: unknown theme variable ${name}`)
   }
+})
+
+test('formatLiveCandidateMetric and activeCheckPollDelayMs handle probability, score, and active polling', () => {
+  assert.equal(
+    formatLiveCandidateMetric({ model: 'gpt-6-astra', display_name: 'gpt-6-astra', probability: 0.834, score: null }, 'probability'),
+    '83.4%',
+  )
+  assert.equal(
+    formatLiveCandidateMetric({ model: 'gpt-6-astra', display_name: 'gpt-6-astra/6.1-sol', probability: null, score: 3.824 }, 'score'),
+    '排名分 3.82',
+  )
+  assert.equal(
+    formatLiveCandidateMetric({ model: 'gpt-6-astra', display_name: 'gpt-6-astra', probability: null, score: null }, 'pending'),
+    '—',
+  )
+  assert.equal(activeCheckPollDelayMs(null), 5000)
+  assert.equal(activeCheckPollDelayMs({ active_check: null }), 5000)
+  assert.equal(activeCheckPollDelayMs({ active_check: { policy_id: 'p1' } }), 2000)
+  assert.equal(activeCheckPollDelayMs({ active_check: null, active_checks: [{ policy_id: 'p1' }] }), 2000)
+})
+
+test('estimatePolicyCapacity warns when single concurrency overflows and recommends higher concurrency', () => {
+  const schedule = {
+    mode: 'interval',
+    interval_min_hours: 1,
+    interval_max_hours: 2,
+    timezone_offset_minutes: 480,
+    jitter_minutes: 15,
+  }
+  const fits = estimatePolicyCapacity(20, 'dubias', 'fixed', schedule, 1)
+  assert.equal(fits.insufficient_concurrency, false)
+  assert.equal(fits.warning, null)
+
+  const warn = estimatePolicyCapacity(40, 'dubias', 'fixed', schedule, 1)
+  assert.equal(warn.exceeds_single_concurrency, true)
+  assert.equal(warn.insufficient_concurrency, true)
+  assert.equal(warn.recommended_concurrency, 2)
+  assert.match(warn.warning, /单并发/)
+
+  const satisfied = estimatePolicyCapacity(40, 'dubias', 'fixed', schedule, 2)
+  assert.equal(satisfied.insufficient_concurrency, false)
+  assert.equal(satisfied.warning, null)
+
+  const huge = estimatePolicyCapacity(500, 'dubias', 'fixed', schedule, 12)
+  assert.equal(huge.exceeds_max_concurrency, true)
+  assert.equal(huge.insufficient_concurrency, true)
+  assert.equal(huge.recommended_concurrency, 12)
+  assert.match(huge.warning, /最高/)
 })
