@@ -149,10 +149,10 @@ impl Peer {
                 call_budgets,
                 ..
             } => {
-                assert_eq!(protocol_version, 7);
+                assert_eq!(protocol_version, 9);
                 assert_eq!(call_budgets, codex_model_health_plugin::call_budgets());
             }
-            other => panic!("expected RPC v7 Ready, got {other:?}"),
+            other => panic!("expected RPC v9 Ready, got {other:?}"),
         }
         peer
     }
@@ -315,7 +315,7 @@ async fn models_awaiting_resume_grant(peer: &mut Peer) -> (u64, u64) {
 }
 
 #[tokio::test]
-async fn rpc_v7_requires_a_resume_grant_before_consuming_the_callback_or_returning() {
+async fn rpc_v9_requires_a_resume_grant_before_consuming_the_callback_or_returning() {
     let mut peer = Peer::new().await;
     let (id, child) = models_awaiting_resume_grant(&mut peer).await;
     // read() 可取消；授权前既不能发消费通知，也不能发最终结果。
@@ -339,7 +339,7 @@ async fn rpc_v7_requires_a_resume_grant_before_consuming_the_callback_or_returni
 }
 
 #[tokio::test]
-async fn rpc_v7_cancelled_resume_cannot_be_revived_by_a_late_grant() {
+async fn rpc_v9_cancelled_resume_cannot_be_revived_by_a_late_grant() {
     let mut peer = Peer::new().await;
     let (id, _) = models_awaiting_resume_grant(&mut peer).await;
     peer.send(Frame::control(Message::Cancel { id })).await;
@@ -433,8 +433,20 @@ impl Host {
         let metadata = |value| Ok((value, vec![]));
         match method {
             "host.http.dispatch" => {
-                let uri = params["uri"].as_str().unwrap_or("");
-                let http_method = params["method"].as_str().unwrap_or("");
+                // 协议 v9：MiddlewareHeader 的 value 必须为 Base64 字符串且能按 SDK Request 解码
+                assert!(
+                    params["headers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|hdr| hdr["value"].is_string()),
+                    "RPC v9 dispatch_http headers must be Base64 strings, got {}",
+                    params["headers"]
+                );
+                let parsed: gateway_plugin_sdk::call::middleware::http::Request =
+                    serde_json::from_value(params.clone()).unwrap();
+                let uri = parsed.uri.as_str();
+                let http_method = parsed.method.as_str();
                 if http_method == "GET" && uri.starts_with("/api/admin/account-groups/options") {
                     let body = serde_json::to_vec(&json!({
                         "code": 200,
@@ -593,10 +605,20 @@ impl Host {
                     self.http_body.is_none(),
                     "previous HTTP body was not released"
                 );
-                // 协议 v5：header 值为字节数组，按 UTF-8 解码后再断言
-                let headers: Vec<(String, Vec<u8>)> =
-                    serde_json::from_value(params["headers"].clone()).unwrap();
-                let headers: Vec<(String, String)> = headers
+                // 协议 v9：header 值为标准带填充 Base64 字符串，通过 SDK HttpRequest 解码后按 UTF-8 断言
+                assert!(
+                    params["headers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|pair| pair[1].is_string()),
+                    "RPC v9 headers must be Base64 strings, got {}",
+                    params["headers"]
+                );
+                let parsed: gateway_plugin_sdk::call::host::HttpRequest =
+                    serde_json::from_value(params.clone()).unwrap();
+                let headers: Vec<(String, String)> = parsed
+                    .headers
                     .into_iter()
                     .map(|(name, value)| {
                         (name, String::from_utf8(value).expect("header 不是 UTF-8"))
@@ -625,7 +647,7 @@ impl Host {
                 let (status, body) = self.http.pop_front().expect("unexpected HTTP request");
                 self.http_body = Some(body);
                 metadata(
-                    json!({"status":status,"http_version":"HTTP/1.1","headers":[],"stream":"github","trailers":[]}),
+                    json!({"status":status,"http_version":"HTTP/1.1","headers":[["content-type","YXBwbGljYXRpb24vanNvbg=="]],"stream":"github","trailers":[]}),
                 )
             }
             "host.http.stream_read" => {
@@ -1006,8 +1028,8 @@ async fn run_account_name_prefers_trimmed_email_and_falls_back_to_name() {
 }
 
 const MEOW_SHA: &str = "dc608d5c097abf96575d5b34f49952ddbd27c281";
-const TRACE_SHA: &str = "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac";
-const DUBIAS_SHA: &str = "6140828b5d2831af20851305f1dbd5758d2b041a";
+const TRACE_SHA: &str = "9dfc8ae9e6a162b5a7f27e088bf7db7e2ecca6ab";
+const DUBIAS_SHA: &str = "faad7e4c3a79715b81864e075ca0a0aa17c3681a";
 
 fn github_reply(host: &mut Host, status: u16, body: Value) {
     host.http
@@ -1362,7 +1384,7 @@ async fn modeltrace_uses_same_host_path_and_resumes_frozen_plan() {
             .as_array()
             .unwrap()
             .len(),
-        22
+        23
     );
     let history = peer.api("api/runs", None, &mut host).await.unwrap();
     assert_eq!(history["runs"][0]["method"], "modeltrace");
@@ -1391,9 +1413,9 @@ async fn dubias_uses_same_host_path_and_resumes_frozen_plan() {
             .as_array()
             .unwrap()
             .len(),
-        83
+        90
     );
-    assert_eq!(boot["catalog"]["methods"][2]["family_count"], 16);
+    assert_eq!(boot["catalog"]["methods"][2]["family_count"], 17);
     let run = peer
         .api(
             "api/runs/start",
@@ -1469,14 +1491,14 @@ async fn dubias_uses_same_host_path_and_resumes_frozen_plan() {
             .as_array()
             .unwrap()
             .len(),
-        83
+        90
     );
     assert_eq!(
         saved["run"]["report"]["family_probabilities"]
             .as_array()
             .unwrap()
             .len(),
-        16
+        17
     );
     let history = peer.api("api/runs", None, &mut host).await.unwrap();
     assert_eq!(history["runs"][0]["method"], "dubias");

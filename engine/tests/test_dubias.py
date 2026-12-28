@@ -57,12 +57,14 @@ class DubiasTests(unittest.TestCase):
         catalogs = worker.handle({"op": "catalog"})["methods"]
         self.assertEqual([c["method"] for c in catalogs], ["meow", "modeltrace", "dubias"])
         dubias = catalogs[2]
-        self.assertEqual(adapter.SOURCE["commit"], "6140828b5d2831af20851305f1dbd5758d2b041a")
-        self.assertEqual(dubias["engine_version"], "6140828")
+        self.assertEqual(adapter.SOURCE["commit"], "faad7e4c3a79715b81864e075ca0a0aa17c3681a")
+        self.assertEqual(dubias["engine_version"], "faad7e4")
         self.assertEqual(dubias["id"], "dubias-shared-v2")
-        self.assertEqual(len(dubias["models"]), 83)
-        self.assertEqual(dubias["family_count"], 16)
+        self.assertEqual(len(dubias["models"]), 90)
+        self.assertEqual(dubias["family_count"], 17)
         self.assertEqual(dubias["tiers"], [{"id": "fixed", "count": 3}])
+        self.assertIsNotNone(adapter.SCORER.ranker.shortlist)
+        self.assertTrue(adapter.SCORER.ranker.shortlist.transitions)
 
     def test_frozen_challenges_and_payload_use_provider_defaults(self):
         restored = json.loads(json.dumps(self.plan))
@@ -106,7 +108,7 @@ class DubiasTests(unittest.TestCase):
                 self.assertEqual(report["analysis"]["probability_status"], "reference_calibrated")
                 self.assertEqual(report["analysis"]["prediction"], "gpt-6-astra")
                 self.assertGreater(report["analysis"]["probability"], 0.9)
-                self.assertEqual(len(report["family_probabilities"]), 16)
+                self.assertEqual(len(report["family_probabilities"]), 17)
                 self.assertAlmostEqual(sum(f["probability"] for f in report["family_probabilities"]), 1.0)
             self.assertTrue(samples[-1]["answer_truncated"])
             self.assertLessEqual(len(samples[-1]["answer"].encode()), 256)
@@ -200,6 +202,31 @@ class DubiasTests(unittest.TestCase):
         )
         proc = subprocess.run([sys.executable, "-X", "utf8", "-B", "-c", script], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_adapter_statically_imports_all_vendored_lmfpd_dependencies(self):
+        import ast
+
+        def collect_modules(path: Path) -> set[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            found: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        found.add(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    found.add(node.module)
+                    if node.module == "concurrent.futures" and any(a.name == "ThreadPoolExecutor" for a in node.names):
+                        found.add("concurrent.futures.thread")
+            found.discard("__future__")
+            return found
+
+        adapter_path = Path(__file__).resolve().parents[1] / "dubias_adapter.py"
+        adapter_imports = collect_modules(adapter_path)
+        vendor_imports: set[str] = set()
+        for py_file in (adapter.VENDOR / "lmfpd").glob("*.py"):
+            vendor_imports |= collect_modules(py_file)
+        missing = sorted(vendor_imports - adapter_imports)
+        self.assertEqual(missing, [], f"dubias_adapter.py 缺少 PyInstaller 静态导入: {missing}")
 
 
 if __name__ == "__main__":

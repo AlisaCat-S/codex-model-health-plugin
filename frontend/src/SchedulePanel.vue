@@ -11,7 +11,7 @@ import type {
   Catalog, Method, ScheduleOverview, SchedulePolicy, PolicyAccountState,
   CheckLogIndexEntry, CheckLogPage, CheckLogRecord, TargetType, ScheduleMode,
 } from './api'
-import { methodText, tierText, reasonText } from './presentation'
+import { methodText, modelTraceChecks, tierText, reasonText } from './presentation'
 import {
   formatBytes, formatMinuteOfDay, parseTimeToMinuteOfDay, formatTimezoneOffset, describeSchedule,
   decisionLabel, decisionTone, formatExactTime, problemAccountStatusLabel, problemAccountStatusTone,
@@ -171,6 +171,18 @@ const canSubmitPolicy = computed(() => {
 const selectedFilterPolicy = computed(() =>
   overview.value?.policies.find(p => p.id === logFilterPolicy.value) ?? null,
 )
+
+const selectedLogTraceAnalysis = computed(() => {
+  const report = selectedLog.value?.report
+  if (!report || report.method !== 'modeltrace') return null
+  return report.analysis
+})
+
+const selectedLogTraceChecks = computed(() => {
+  const report = selectedLog.value?.report
+  if (!report || report.method !== 'modeltrace' || report.planned_samples <= 0 || report.valid_samples < report.planned_samples) return []
+  return modelTraceChecks(report.analysis)
+})
 
 const logDetailCandidates = computed<[string, number][]>(() => {
   const report = selectedLog.value?.report
@@ -746,7 +758,7 @@ onScopeDispose(() => {
 
     <!-- Inline confirmations -->
     <div v-if="confirmDeletePolicy" class="confirm-banner" role="alertdialog" aria-label="确认删除策略">
-      <div>
+      <div class="flex flex-col gap-1 min-w-0">
         <strong>确认删除策略「{{ confirmDeletePolicy.name }}」？</strong>
         <p class="m-0 text-z-xs">删除策略后将同时自动删除该策略对应的全部检测日志记录，此操作不可撤销。</p>
       </div>
@@ -757,7 +769,7 @@ onScopeDispose(() => {
     </div>
 
     <div v-if="confirmEnableAccount" class="confirm-banner" role="alertdialog" aria-label="确认手动恢复启用账号">
-      <div>
+      <div class="flex flex-col gap-1 min-w-0">
         <strong>确认人工恢复启用账号「{{ confirmEnableAccount.account_name }}」？</strong>
         <p class="m-0 text-z-xs">请先查看下方检测报告确认模型行为正常；恢复启用后将重新参与主服务调度和后续随机巡检。</p>
       </div>
@@ -778,7 +790,7 @@ onScopeDispose(() => {
               <p class="subtitle">动态巡检分组或单账号 · 降智/不符自动禁用 · 多账号自动错峰执行</p>
             </div>
           </div>
-          <ZIconButton aria-label="刷新定时巡检状态" :disabled="loading" @click="loadAll"><RefreshCw class="size-4" /></ZIconButton>
+          <ZIconButton text aria-label="刷新定时巡检状态" :disabled="loading" @click="loadAll"><RefreshCw class="size-4" /></ZIconButton>
         </div>
       </template>
       <template #body>
@@ -1023,11 +1035,11 @@ onScopeDispose(() => {
 
           <div class="field">
             <label id="sched-min-hours-label">最小检测间隔（小时）</label>
-            <ZInputNumber v-model="formMinHours" aria-labelledby="sched-min-hours-label" :min="1" :max="720" unit="小时" :disabled="savingPolicy" />
+            <ZInputNumber v-model="formMinHours" aria-labelledby="sched-min-hours-label" class="w-full" :min="1" :max="720" unit="小时" :disabled="savingPolicy" />
           </div>
           <div class="field">
             <label id="sched-max-hours-label">最大检测间隔（小时，等于最小值为固定间隔）</label>
-            <ZInputNumber v-model="formMaxHours" aria-labelledby="sched-max-hours-label" :min="formMinHours" :max="720" unit="小时" :disabled="savingPolicy" />
+            <ZInputNumber v-model="formMaxHours" aria-labelledby="sched-max-hours-label" class="w-full" :min="formMinHours" :max="720" unit="小时" :disabled="savingPolicy" />
           </div>
 
           <template v-if="formMode === 'window_interval'">
@@ -1047,7 +1059,7 @@ onScopeDispose(() => {
 
           <div class="field">
             <label id="sched-jitter-label">随机抖动防定时检测（分钟，自动叠加随机秒 0–59s）</label>
-            <ZInputNumber v-model="formJitterMinutes" aria-labelledby="sched-jitter-label" :min="1" :max="120" unit="分钟" :disabled="savingPolicy" />
+            <ZInputNumber v-model="formJitterMinutes" aria-labelledby="sched-jitter-label" class="w-full" :min="1" :max="120" unit="分钟" :disabled="savingPolicy" />
           </div>
         </div>
 
@@ -1152,11 +1164,11 @@ onScopeDispose(() => {
           </template>
           <template #actions="{ row }">
             <div class="table-actions justify-center">
-              <ZIconButton size="small" title="查看账号与日志" :aria-label="`查看策略 ${row.name} 的账号与日志`" @click="inspectPolicyLogs(row)"><FileSearch class="size-4" /></ZIconButton>
-              <ZIconButton size="small" title="立即执行策略" :aria-label="`立即执行策略 ${row.name}`" :disabled="busy || !row.enabled || row.enabled_member_count === 0" @click="triggerPolicy(row.id)"><Play class="size-4" /></ZIconButton>
-              <ZIconButton size="small" title="复制策略" :aria-label="`复制策略 ${row.name}`" :disabled="busy" @click="duplicatePolicy(row)"><Copy class="size-4" /></ZIconButton>
-              <ZIconButton size="small" title="编辑策略" :aria-label="`编辑策略 ${row.name}`" :disabled="busy" @click="editPolicy(row)"><Pencil class="size-4" /></ZIconButton>
-              <ZIconButton size="small" title="删除策略" :aria-label="`删除策略 ${row.name}`" :disabled="busy" @click="confirmDeletePolicy = row"><Trash2 class="size-4" /></ZIconButton>
+              <ZIconButton text size="small" title="查看账号与日志" :aria-label="`查看策略 ${row.name} 的账号与日志`" @click="inspectPolicyLogs(row)"><FileSearch class="size-4" /></ZIconButton>
+              <ZIconButton text size="small" title="立即执行策略" :aria-label="`立即执行策略 ${row.name}`" :disabled="busy || !row.enabled || row.enabled_member_count === 0" @click="triggerPolicy(row.id)"><Play class="size-4" /></ZIconButton>
+              <ZIconButton text size="small" title="复制策略" :aria-label="`复制策略 ${row.name}`" :disabled="busy" @click="duplicatePolicy(row)"><Copy class="size-4" /></ZIconButton>
+              <ZIconButton text size="small" title="编辑策略" :aria-label="`编辑策略 ${row.name}`" :disabled="busy" @click="editPolicy(row)"><Pencil class="size-4" /></ZIconButton>
+              <ZIconButton text size="small" title="删除策略" :aria-label="`删除策略 ${row.name}`" :disabled="busy" @click="confirmDeletePolicy = row"><Trash2 class="size-4" /></ZIconButton>
             </div>
           </template>
         </ZTable>
@@ -1430,7 +1442,7 @@ onScopeDispose(() => {
               · {{ selectedLog.request_model }} → 预期 {{ selectedLog.expected_model }} · Key：{{ selectedLog.key_name }}
             </p>
           </div>
-          <ZIconButton aria-label="关闭日志详情" @click="selectedLog = null"><X class="size-4" /></ZIconButton>
+          <ZIconButton text aria-label="关闭日志详情" @click="selectedLog = null"><X class="size-4" /></ZIconButton>
         </div>
       </template>
       <template #body>
@@ -1453,8 +1465,8 @@ onScopeDispose(() => {
 
         <div v-if="logDetailTab === 'fingerprint'" class="report-grid">
           <div>
-            <p class="text-z-sm font-emphasis mt-0">前 5 候选匹配结果</p>
-            <p v-if="!logDetailCandidates.length" class="muted text-z-sm">本次检测未产生候选排名（可能为执行异常或序列形态异常）。</p>
+            <p class="text-z-sm font-emphasis mt-0 mb-3">前 5 候选匹配结果</p>
+            <p v-if="!logDetailCandidates.length" class="muted text-z-sm mb-3">本次检测未产生候选排名（可能为执行异常或序列形态异常）。</p>
             <div v-for="[name, value] in logDetailCandidates" :key="name" class="candidate">
               <div class="flex justify-between gap-3 text-z-sm">
                 <span class="break-all">{{ name === 'other_known_external' ? '其他 / 未建模行为' : name === '__unknown_model__' ? '未知 / 库外模型' : name }}</span>
@@ -1465,7 +1477,14 @@ onScopeDispose(() => {
           </div>
           <div class="report-note">
             <strong>{{ selectedLog.verdict }}</strong>
-            <p v-if="selectedLog.report?.reasons?.length">{{ selectedLog.report.reasons.map(r => reasonText[r] || r).join('，') }}</p>
+            <p v-if="selectedLogTraceAnalysis?.reject_reason_zh && selectedLog.planned_samples > 0 && selectedLog.valid_samples >= selectedLog.planned_samples">{{ selectedLogTraceAnalysis.reject_reason_zh }}</p>
+            <p v-else-if="selectedLog.report?.reasons?.length">{{ selectedLog.report.reasons.map(r => reasonText[r] || r).join('，') }}</p>
+            <ul v-if="selectedLogTraceChecks.length" class="decision-checks">
+              <li v-for="item in selectedLogTraceChecks" :key="item.label">
+                <span>{{ item.label }}</span>
+                <span :class="item.passed ? 'decision-check-pass' : 'decision-check-fail'">{{ item.detail }}</span>
+              </li>
+            </ul>
             <p v-if="selectedLog.disable_error">禁用接口返回异常：{{ selectedLog.disable_error }}</p>
             <p class="text-z-xs mb-1">
               {{ methodText(selectedLog.method) }} · 档位 {{ tierText[selectedLog.tier] || selectedLog.tier }}

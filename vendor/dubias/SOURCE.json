@@ -1,20 +1,23 @@
 {
   "repository": "https://github.com/Ikaleio/dubias",
-  "commit": "6140828b5d2831af20851305f1dbd5758d2b041a",
-  "built_at": "2026-12-14T11:57:33.071Z",
-  "source_unified_bank_sha256": "81de787258dd4419511a5a81094d819f3fa573611e54c07c17fcf2f4d86a2847",
+  "commit": "faad7e4c3a79715b81864e075ca0a0aa17c3681a",
+  "built_at": "2026-12-27T08:59:18.383Z",
+  "source_unified_bank_sha256": "b06b8a48d10214ec8248ac6a92b665b45c49db224fb702f3f20f47cec918b7c4",
   "files": {
-    "lmfpd/_analysis.py": "30245d5f65c450c6bd8c052336e25c6c192a06f3f391add1880451d699ab5771",
+    "lmfpd/_analysis.py": "92bb24e978a21e8ada2f1eea4ddd83bb02af579ddab58fdebcf0755119e33dc4",
     "lmfpd/_challenge.py": "345599b897144976387cef4b68e6fa1937021588e462bbaba0f581cc303e6c7e",
     "lmfpd/_codec.py": "2c0479e89dd7ea125865c41983b6ca5df3be904705ff1159e2992bcfa913df0f",
-    "lmfpd/_features.py": "d478f31e9301872a869df7a85c55d1eb0d7349bae4c28f30d110b1f3ebd9d297",
-    "lmfpd/_ranker.py": "31066246f4b123ceff0d9db7a6f7ec193eea286407b3313da6b2fa3ce99a9486",
+    "lmfpd/_context.py": "58ddeb2a43fcba051d74579a9fee0f7e18f161aa551aa74e5306dd209b4dcf21",
+    "lmfpd/_features.py": "99d25cc81ed3662e2a912c11438a93e201154c712d7f00f3bf151b7f9e3aadc2",
+    "lmfpd/_ranker.py": "225b0cbd4b194ad793715ab97e42e05bd3a83c81bc15f58c89f352456362b920",
+    "lmfpd/_rerank.py": "323cf1df2baa7d93dce42b5959cf4a3f021fdaa587997d770fda9d42f2f27ad1",
+    "lmfpd/_sequence.py": "a85745ba360727e5c2bb7718fab447e5711c24c976ac689cc4355d08bfd3122d",
     "lmfpd/_types.py": "4a594f6b428d7c89a57313d9e1dbff9650f0e89b2e8439b7ef2586747037b6ea",
     "lmfpd/templates.json": "c1d3f60cef699c18ee074679a9e30404459dfdf2e6587b23010735fc10c42fac",
-    "data/shared_detector.bin": "37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7",
+    "data/shared_detector.bin": "687a5804fc184ea7f714825363e85f2e4a94cd57f0d0d59c41dcc11ecf275512",
     "LICENSE": "238afb57e498990742f84b9ce6167b4e256ac06104a9938ce953bc41c14bea51"
   },
   "derived_files": {
-    "data/bank_meta.json": "917cf5de55d4a0282533c3603d76ee3021abcf2e9ab6d4375f82f71375047dea"
+    "data/bank_meta.json": "8654027530d7edc413d1d48ebe9142da7160bee0ff63c83bca804aecf7d8017a"
   }
 }

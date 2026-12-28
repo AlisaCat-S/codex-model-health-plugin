@@ -1,0 +1,175 @@
+[
+  {
+    "message": {
+      "type": "hello",
+      "handshake": {
+        "protocol_version": 9,
+        "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "plugin_id": "local.model-health",
+        "instance_id": "smoke",
+        "generation": 1,
+        "incarnation": "smoke",
+        "configuration": {},
+        "contributes": {
+          "management": {
+            "version": 2,
+            "stages": [
+              "management"
+            ],
+            "id": "",
+            "inputFormats": [],
+            "outputFormats": []
+          }
+        }
+      }
+    },
+    "payload": "",
+    "frame_hex": "00000021000000000000014a7b2274797065223a2268656c6c6f222c22646174615f6279746573223a3333307d7b2270726f746f636f6c5f76657273696f6e223a392c2261727469666163745f736861323536223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c22706c7567696e5f6964223a226c6f63616c2e6d6f64656c2d6865616c7468222c22696e7374616e63655f6964223a22736d6f6b65222c2267656e65726174696f6e223a312c22696e6361726e6174696f6e223a22736d6f6b65222c22636f6e66696775726174696f6e223a7b7d2c22636f6e7472696275746573223a7b226d616e6167656d656e74223a7b2276657273696f6e223a322c22737461676573223a5b226d616e6167656d656e74225d2c226964223a22222c22696e707574466f726d617473223a5b5d2c226f7574707574466f726d617473223a5b5d7d7d7d"
+  },
+  {
+    "message": {
+      "type": "ready",
+      "protocol_version": 9,
+      "incarnation": "smoke",
+      "call_budgets": {}
+    },
+    "payload": "",
+    "frame_hex": "0000004d00000000000000007b2274797065223a227265616479222c2270726f746f636f6c5f76657273696f6e223a392c22696e6361726e6174696f6e223a22736d6f6b65222c2263616c6c5f62756467657473223a7b7d7d"
+  },
+  {
+    "message": {
+      "type": "call",
+      "id": 3,
+      "method": "management.handle",
+      "context": {
+        "call_id": 3,
+        "instance_id": "smoke",
+        "generation": 1,
+        "incarnation": "smoke",
+        "stage": "management",
+        "timeout_ms": 120000,
+        "resource_stream": false,
+        "resource_scope_id": "smoke"
+      },
+      "params": {
+        "method": "POST",
+        "path": "api/models",
+        "query": "",
+        "content_type": "application/json",
+        "headers": []
+      }
+    },
+    "payload": "{\"key_id\":\"smoke-key\"}",
+    "frame_hex": "00000057000000000000011a7b2274797065223a2263616c6c222c226964223a332c226d6574686f64223a226d616e6167656d656e742e68616e646c65222c22636f6e746578745f6279746573223a3136352c22646174615f6279746573223a39357d7b2263616c6c5f6964223a332c22696e7374616e63655f6964223a22736d6f6b65222c2267656e65726174696f6e223a312c22696e6361726e6174696f6e223a22736d6f6b65222c227374616765223a226d616e6167656d656e74222c2274696d656f75745f6d73223a3132303030302c227265736f757263655f73747265616d223a66616c73652c227265736f757263655f73636f70655f6964223a22736d6f6b65227d7b226d6574686f64223a22504f5354222c2270617468223a226170692f6d6f64656c73222c227175657279223a22222c22636f6e74656e745f74797065223a226170706c69636174696f6e2f6a736f6e222c2268656164657273223a5b5d7d7b226b65795f6964223a22736d6f6b652d6b6579227d"
+  },
+  {
+    "message": {
+      "type": "callback",
+      "id": 2,
+      "parent_id": 1,
+      "method": "host.models.list",
+      "params": {
+        "client_key_id": "smoke-key",
+        "protocol": "openai",
+        "client_version": "model-health/0.7.0"
+      }
+    },
+    "payload": "",
+    "frame_hex": "0000005400000000000000577b2274797065223a2263616c6c6261636b222c226964223a322c22706172656e745f6964223a312c226d6574686f64223a22686f73742e6d6f64656c732e6c697374222c22646174615f6279746573223a38377d7b22636c69656e745f6b65795f6964223a22736d6f6b652d6b6579222c2270726f746f636f6c223a226f70656e6169222c22636c69656e745f76657273696f6e223a226d6f64656c2d6865616c74682f302e372e30227d"
+  },
+  {
+    "message": {
+      "type": "suspend",
+      "id": 1,
+      "epoch": 1
+    },
+    "payload": "",
+    "frame_hex": "0000002300000000000000007b2274797065223a2273757370656e64222c226964223a312c2265706f6368223a317d"
+  },
+  {
+    "message": {
+      "type": "result",
+      "id": 2,
+      "result": {
+        "models": [
+          "gpt-6-astra"
+        ]
+      }
+    },
+    "payload": "body",
+    "frame_hex": "00000028000000000000001e7b2274797065223a22726573756c74222c226964223a322c22646174615f6279746573223a32367d7b226d6f64656c73223a5b226770742d362d6173747261225d7d626f6479"
+  },
+  {
+    "message": {
+      "type": "resume",
+      "id": 1,
+      "epoch": 1
+    },
+    "payload": "",
+    "frame_hex": "0000002200000000000000007b2274797065223a22726573756d65222c226964223a312c2265706f6368223a317d"
+  },
+  {
+    "message": {
+      "type": "resumed",
+      "id": 1,
+      "epoch": 1
+    },
+    "payload": "",
+    "frame_hex": "0000002300000000000000007b2274797065223a22726573756d6564222c226964223a312c2265706f6368223a317d"
+  },
+  {
+    "message": {
+      "type": "callback_consumed",
+      "id": 2,
+      "parent_id": 1
+    },
+    "payload": "",
+    "frame_hex": "0000003100000000000000007b2274797065223a2263616c6c6261636b5f636f6e73756d6564222c226964223a322c22706172656e745f6964223a317d"
+  },
+  {
+    "message": {
+      "type": "cancel",
+      "id": 1
+    },
+    "payload": "",
+    "frame_hex": "0000001800000000000000007b2274797065223a2263616e63656c222c226964223a317d"
+  },
+  {
+    "message": {
+      "type": "cancelled",
+      "id": 1
+    },
+    "payload": "",
+    "frame_hex": "0000001b00000000000000007b2274797065223a2263616e63656c6c6564222c226964223a317d"
+  },
+  {
+    "message": {
+      "type": "error",
+      "id": 3,
+      "error": {
+        "code": "invalid_input",
+        "send_state": "not_sent",
+        "http_status": 400,
+        "message": "bad input"
+      }
+    },
+    "payload": "",
+    "frame_hex": "0000002700000000000000587b2274797065223a226572726f72222c226964223a332c22646174615f6279746573223a38387d7b22636f6465223a22696e76616c69645f696e707574222c2273656e645f7374617465223a226e6f745f73656e74222c22687474705f737461747573223a3430302c226d657373616765223a2262616420696e707574227d"
+  },
+  {
+    "message": {
+      "type": "end",
+      "id": 5,
+      "error": null
+    },
+    "payload": "",
+    "frame_hex": "0000002400000000000000007b2274797065223a22656e64222c226964223a352c22646174615f6279746573223a307d"
+  },
+  {
+    "message": {
+      "type": "shutdown"
+    },
+    "payload": "",
+    "frame_hex": "0000001300000000000000007b2274797065223a2273687574646f776e227d"
+  }
+]

@@ -119,7 +119,7 @@ jobs:
           docker run --rm --platform "${{ matrix.platform }}" \
             -v "$PWD:/work" -w /work rust:1.99-slim-bookworm \
             sh -c 'cargo install --git https://github.com/zyycn/codex-proxy-rs.git \
-              --rev 11fe2359ebc75bc03c1ff7227e5ef9c3146d6a29 \
+              --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 \
               --locked --root /work/.tools/cpr-cli codex-proxy-plugin-cli'
           test -x .tools/cpr-cli/bin/cpr-plugin
       - name: 前端单测
@@ -174,9 +174,9 @@ jobs:
           自动构建发布（时间版本号，UTC）。
 
           - 版本：${TAG#v}（语义版本 + 时间戳后缀，时间部分为 UTC）
-          - 对应宿主：[Codex Proxy RS v3.65.0](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.65.0)，插件 RPC **v7**；清单兼容范围：\`${HOST_RANGE}\`。
-          - 升级：本版将内置 **Dubias** 同步至上游提交 \`6140828\`（\`Ikaleio/dubias\`，83 个模型 / 16 个家族，多语言数字序列挑战与闭集温度校准；离线评分模块与参考库文件哈希不变，引擎沿用 \`--onedir\` + \`.tar.xz\` 打包）。核对宿主最新正式版仍为 v3.65.0 SDK / 同源 CLI 与 UI v0.15.0（兼容下限仍为 v3.37.2）、ModelTrace v6 开集归因（提交 \`09a0ae5\`）与 Meow（\`dc608d5\`）。
-          - 适配差异与验证：[SDK 升级说明](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/sdk-upgrade-2026-12-14.md)。
+          - 对应宿主：[Codex Proxy RS v3.70.0](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)，插件 RPC **v9**；清单兼容范围：\`${HOST_RANGE}\`。
+          - 升级：同步至宿主 **v3.70.0 SDK / 同源 CLI（RPC v9，仅兼容 >=3.70.0 宿主；本插件不注册中间件，不涉及 middleware v7 的 \`account_relation\`）** 与 **UI v0.20.0**；内置 **ModelTrace** 同步至 \`9dfc8ae\`（v6 开集归因，23 个模型，新增 \`gpt-6.3-astra\` 与 \`decision_checks\`），内置 **Dubias** 同步至 \`faad7e4\`（90 个模型 / 17 个家族，新增转移特征 shortlist 重排），**Meow** 核对仍为 \`dc608d5\` 无新增提交。
+          - 适配差异与验证：[SDK 升级说明](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/sdk-upgrade-2026-12-28.md)。
           - 制品（Linux glibc 2.36+，如 Debian 12；不支持 Alpine/musl 与 Windows）：
             - \`local.model-health-${TAG#v}-x86_64-unknown-linux-gnu.tar.gz\`（AMD64/Intel 64）
             - \`local.model-health-${TAG#v}-aarch64-unknown-linux-gnu.tar.gz\`（ARM64）

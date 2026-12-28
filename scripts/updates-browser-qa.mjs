@@ -22,7 +22,7 @@ await page.addInitScript(() => {
   }})
 })
 async function load(query = '') {
-  await page.goto(`${base}?preview=1${query}`)
+  await page.goto(`${base}?preview=1&panel=manual${query}`)
   await page.getByRole('button', {name:'检查 Meow 更新',exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/upstreams/check').length),0)
 }
@@ -113,18 +113,21 @@ try {
   const mock = `document.documentElement.dataset.theme=${JSON.stringify(theme.name)};for(const [name,value] of Object.entries(${JSON.stringify(theme.tokens)}))document.documentElement.style.setProperty('--z-'+name,value);delete window.codexProxyPlugin;window.__calls=[];window.codexProxyPlugin={version:2,async request(input){window.__calls.push(input);let value;
     if(input.path==='api/bootstrap')value=${JSON.stringify(boot)};
     else if(input.path==='api/runs')value={runs:[]};
+    else if(input.path==='api/schedules/overview')value={settings:{retention_days:60,max_concurrency:1,max_concurrency_limit:12},storage:{runs_bytes:0,runs_records:0,runs_limit_bytes:4194304,schedules_bytes:0,schedules_records:0,schedules_limit_bytes:4194304,logs_bytes:0,logs_records:0,logs_limit_bytes:16777216,total_bytes:0,total_records:0,total_limit_bytes:25165824,retention_days:60},groups:[],accounts:[],keys:[],policies:[],active_check:null,active_checks:[],capacity_summary:null,problem_accounts:[]};
+    else if(input.path==='api/schedules/logs')value={logs:{items:[],total:0,page:1,page_size:20,total_pages:1},storage:{runs_bytes:0,runs_records:0,runs_limit_bytes:4194304,schedules_bytes:0,schedules_records:0,schedules_limit_bytes:4194304,logs_bytes:0,logs_records:0,logs_limit_bytes:16777216,total_bytes:0,total_records:0,total_limit_bytes:25165824,retention_days:60}};
     else if(input.path==='api/upstreams/check'){const source=${JSON.stringify(boot.sources)}.find(s=>s.method===JSON.parse(input.body).method);value={check:{method:source.method,status:'identical',checked_at:Date.now(),latest_commit:source.bundled_commit,ahead_by:0,behind_by:0,compare_url:source.url}}}
-    else throw Error('unexpected sandbox request');
+    else throw Error('unexpected sandbox request: '+input.path);
     return{status:200,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(value)).buffer}}};`
   const srcdoc = `<html><head><meta http-equiv="Content-Security-Policy" content="${csp}"><style>${css}</style></head><body style="padding:24px;background:var(--z-color-bg-layout)"><div id="app"></div><script>${mock}</script><script>${js.replaceAll('</script','<\\/script')}</script></body></html>`
   await page.setContent('<iframe title="Plugin sandbox" sandbox="allow-scripts" style="border:0;width:100%;height:1000px"></iframe><textarea aria-label="粘贴验收"></textarea>')
   await page.locator('iframe').evaluate((frame, content)=>{frame.srcdoc=content},srcdoc)
   const frame = page.frameLocator('iframe')
+  await frame.getByRole('radio',{name:'手动检测',exact:true}).click()
   await frame.getByRole('button',{name:'检查 Meow 更新',exact:true}).waitFor()
   assert.equal(await frame.locator('html').evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--z-color-primary').trim().length>0),true)
   const initialCalls = await frame.locator('html').evaluate(()=>window.__calls.map(c=>c.path))
   assert.equal(initialCalls.filter(path=>path==='api/bootstrap').length,1)
-  assert(initialCalls.includes('api/runs') && initialCalls.every(path=>['api/bootstrap','api/runs'].includes(path)))
+  assert(initialCalls.includes('api/runs') && initialCalls.every(path=>['api/bootstrap','api/runs','api/schedules/overview','api/schedules/logs'].includes(path)))
   await frame.getByRole('button',{name:'复制 Meow 地址',exact:true}).click()
   await frame.getByText('已复制',{exact:true}).waitFor()
   await page.getByRole('textbox',{name:'粘贴验收',exact:true}).focus()

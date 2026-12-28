@@ -2,6 +2,19 @@
 @import '@codex-proxy/ui/tailwind.css';
 @import 'tailwindcss/utilities.css' layer(utilities) source('../');
 
+/* UI v0.19+ 内置 Tailwind Preflight 会清零段落与列表默认边距；放进 components 层以保留 utilities 优先级。 */
+@layer components {
+  .explanation p, .explanation ul { margin: .75rem 0; }
+  .report-note p { margin: .65rem 0; }
+  .error-panel p { margin: .5rem 0 .75rem; }
+  .sample-error { margin: .75rem 0; }
+  .sample-progress { display: block; width: 100%; height: .45rem; border: none; border-radius: 1rem; margin: 1.25rem 0 .6rem; overflow: hidden; background: var(--z-color-fill-secondary); }
+  .sample-progress::-webkit-progress-bar { background: var(--z-color-fill-secondary); }
+  .sample-progress::-webkit-progress-value { background: var(--z-color-primary); border-radius: 1rem; }
+  .link-btn { background: none; border: none; padding: 0; color: var(--z-color-primary); cursor: pointer; font: inherit; }
+  .link-btn:hover { text-decoration: underline; }
+}
+
 /* 兼容 UI v0.8–v0.9 宿主缺失的新增组件 Token；新宿主的内联主题值优先级更高。 */
 :root {
   --z-popover-shadow: var(--z-box-shadow);
@@ -38,19 +51,20 @@ h2 { margin: 0; font-size: 1.125rem; font-weight: 700; }
 .progress-facts strong { font-size: 1.65rem; font-variant-numeric: tabular-nums; }
 .progress-facts small { font-size: 1rem; font-weight: 400; color: var(--z-color-text-secondary); }
 .progress-facts .verdict-text { font-size: 1.15rem; padding-top: .3rem; }
-.sample-progress { display: block; width: 100%; height: .45rem; border: none; border-radius: 1rem; margin: 1.25rem 0 .6rem; overflow: hidden; background: var(--z-color-fill-secondary); }
-.sample-progress::-webkit-progress-bar { background: var(--z-color-fill-secondary); }
-.sample-progress::-webkit-progress-value { background: var(--z-color-primary); border-radius: 1rem; }
 .report-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 2rem; }
 .candidate { margin: 1rem 0; }
 .candidate-track { height: .45rem; border-radius: 1rem; background: var(--z-color-fill-secondary); margin-top: .5rem; overflow: hidden; }
 .candidate-track > div { height: 100%; background: var(--z-color-primary); border-radius: 1rem; }
 .report-note { padding: 1.2rem; border-radius: var(--z-border-radius); background: var(--z-color-fill-quaternary); font-size: .875rem; color: var(--z-color-text-secondary); line-height: 1.7; }
 .report-note > strong { color: var(--z-color-text); display: block; }
+.decision-checks { list-style: none; padding: .6rem 0; margin: .65rem 0; border-top: 1px solid var(--z-color-border-secondary); border-bottom: 1px solid var(--z-color-border-secondary); display: grid; gap: .35rem; font-size: .8rem; }
+.decision-checks li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .25rem .75rem; }
+.decision-check-pass { color: var(--z-color-success-text); font-weight: 500; }
+.decision-check-fail { color: var(--z-color-warning-text); font-weight: 500; }
 .baseline-hash { font-size: .7rem; overflow-wrap: anywhere; }
 .sample-answer { white-space: normal; overflow-wrap: anywhere; font-size: .8rem; line-height: 1.5; }
 .preview-note { background: var(--z-color-warning-container); color: var(--z-color-warning-on-container); padding: .65rem 1rem; border-radius: var(--z-border-radius); font-size: .8rem; }
-.error-panel { padding: 1rem; background: var(--z-color-error-container); color: var(--z-color-error-on-container); border-radius: var(--z-border-radius); }
+.error-panel { padding: 1rem; background: var(--z-color-error-container); color: var(--z-color-error-on-container); border-radius: var(--z-border-radius); overflow-wrap: anywhere; }
 .sample-error { padding: .75rem; background: var(--z-color-warning-container); color: var(--z-color-warning-on-container); border-radius: var(--z-border-radius); font-size: .8rem; overflow-wrap: anywhere; }
 .schedule-notice { margin: 0; padding: .75rem 1rem; background: var(--z-color-primary-container); color: var(--z-color-text); border-radius: var(--z-border-radius); font-size: .85rem; }
 .confirm-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding: 1rem; background: var(--z-color-warning-container); color: var(--z-color-warning-on-container); border-radius: var(--z-border-radius); }
@@ -71,8 +85,6 @@ h2 { margin: 0; font-size: 1.125rem; font-weight: 700; }
 .table-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: .25rem; }
 .section-icon-danger { color: var(--z-color-error); background: var(--z-color-error-container); }
 .time-input { height: var(--z-control-height); padding: 0 .75rem; border: 1px solid var(--z-color-border); border-radius: var(--z-border-radius); background: var(--z-color-bg-container); color: var(--z-color-text); font: inherit; }
-.link-btn { background: none; border: none; padding: 0; color: var(--z-color-primary); cursor: pointer; font: inherit; }
-.link-btn:hover { text-decoration: underline; }
 .problem-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding: .9rem 1rem; border-radius: var(--z-border-radius); background: var(--z-color-fill-quaternary); border: 1px solid var(--z-color-border-secondary); }
 .log-filter-bar { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); gap: .75rem; align-items: center; }
 @media (max-width: 1000px) { .setup-grid { grid-template-columns: 1fr; } .schedule-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .log-filter-bar { grid-template-columns: 1fr 1fr; } }

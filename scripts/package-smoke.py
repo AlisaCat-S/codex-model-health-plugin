@@ -1,4 +1,5 @@
-"""Exercise the packaged executable over RPC v7; public GitHub checks are opt-in."""
+"""Exercise the packaged executable over RPC v9; public GitHub checks are opt-in."""
+import base64
 import hashlib
 import json
 import os
@@ -69,9 +70,8 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
                'exec /usr/bin/env -i ./bin/plugin']
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
 
-    # 协议 v7 帧编码：[u32 元数据长度][u64 载荷总长][元数据 JSON][业务 data JSON][原始正文]；
-    # Hello.configuration / Call.params / Callback.params / Result.result 移入 data 段，
-    # 元数据内以 data_bytes 声明长度（为 0 时省略）。
+    # 协议 v9 帧编码：[u32 帧头长度][u64 载荷总长][FrameHeader JSON][context/data JSON][原始正文]；
+    # Hello.handshake、Call.context/params、Callback.params、Result.result 与 Error 均移入载荷。
     def send(message, payload=b""):
         process.stdin.write(encode_frame(message, payload))
         process.stdin.flush()
@@ -108,10 +108,14 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             url = params["url"]
             pattern = r"https://api\.github\.com/repos/(chen-006/meow-llm-detector|xqy2006/ModelTrace|Ikaleio/dubias)/(commits\?per_page=1|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}\?per_page=1&page=2)"
             assert re.fullmatch(pattern, url), url
-            headers = {name: bytes(value).decode() for name, value in params["headers"]}
+            headers = {}
+            for name, value in params["headers"]:
+                assert isinstance(value, str), f"RPC v9 header must be Base64 string: {name}={value!r}"
+                headers[name] = base64.b64decode(value, validate=True).decode()
             assert set(headers) == {"User-Agent", "Accept", "X-GitHub-Api-Version"}
             assert headers["User-Agent"] == f'codex-model-health/{manifest["version"]}'
             status = 200
+            content_type = b"application/json; charset=utf-8"
             if updates_live:
                 class NoRedirect(urllib.request.HTTPRedirectHandler):
                     def redirect_request(self, *args):
@@ -120,9 +124,15 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
                 try:
                     with opener.open(urllib.request.Request(url, headers=headers), timeout=10) as response:
                         status = response.status
+                        header_ct = response.headers.get("Content-Type")
+                        if header_ct:
+                            content_type = header_ct.encode("latin-1")
                         body = response.read(262145)
                 except urllib.error.HTTPError as error:
                     status, body = error.code, b""
+                    header_ct = error.headers.get("Content-Type") if error.headers else None
+                    if header_ct:
+                        content_type = header_ct.encode("latin-1")
                     error.close()
             else:
                 if "/compare/" in url:
@@ -132,7 +142,8 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
                     data = [{"sha": source["bundled_commit"] if source["method"] == "meow" else "a" * 40}]
                 body = json.dumps(data).encode()
             host["http_body"] = body
-            return {"status": status, "http_version": "HTTP/1.1", "headers": [], "stream": "github", "trailers": []}, b""
+            response_headers = [["content-type", base64.b64encode(content_type).decode("ascii")]]
+            return {"status": status, "http_version": "HTTP/1.1", "headers": response_headers, "stream": "github", "trailers": []}, b""
         if method == "host.http.stream_read":
             assert params["stream"] == "github" and not payload
             body = host["http_body"]
@@ -294,7 +305,8 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
                 print("MODELTRACE ABSENT: methods=meow; real_model_calls=0", flush=True)
                 sys.exit(1)
             trace = next(c for c in catalogs if c["method"] == "modeltrace")
-            assert len(trace["models"]) == 22 and trace["family_count"] == 2
+            assert len(trace["models"]) == 23 and trace["family_count"] == 2
+            assert any(m["id"] == "gpt-6.3-astra" for m in trace["models"])
             status, result = api("api/runs/start", {"method": "modeltrace", "account_id": "smoke-account", "key_id": "smoke-key",
                                 "request_model": "gpt-6-astra", "claimed_model": "unified", "tier": "fixed"})
             assert status == 200, result
@@ -315,9 +327,17 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
                         assert status == 200, response
             assert result["run"]["status"] == "completed" and result["run"]["report"]["valid_samples"] == 3
             assert result["run"]["report"]["verdict"] == "insufficient"
-            assert result["run"]["report"]["analysis"]["decision"] == "reject"
-            assert result["run"]["report"]["analysis"]["reject_reason"] == "outside_library_or_incompatible"
-            assert len(result["run"]["report"]["analysis"]["results"]) == 22
+            analysis = result["run"]["report"]["analysis"]
+            assert analysis["decision"] == "reject"
+            assert analysis["reject_reason"] == "outside_library_or_incompatible"
+            assert isinstance(analysis["reject_reason_zh"], str)
+            assert "未达到" in analysis["reject_reason_zh"] and "无法据此断定模型在库外" in analysis["reject_reason_zh"]
+            checks = analysis["decision_checks"]
+            assert set(checks.keys()) == {"tau_abs", "dom_rival", "dom_u"}
+            assert all(isinstance(v, bool) for v in checks.values())
+            assert checks["tau_abs"] is False and checks["dom_u"] is False
+            assert set(analysis["thresholds"].keys()) == {"tau_abs", "dom_rival", "dom_u"}
+            assert len(analysis["results"]) == 23
             assert len({a["job_id"] for a in result["run"]["attempts"]}) == 3
             assert host["executions"] == before + 3
             status, restored = api("api/runs/get", {"id": run_id})
@@ -326,13 +346,13 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             status, history = api("api/runs")
             assert status == 200 and history["runs"][0]["method"] == "modeltrace"
             assert history["runs"][0]["report"] == result["run"]["report"]
-            print("MODELTRACE PASS: completed=3/3; candidates=22; open_set_reject=PASS; pinned_account_key=PASS; frozen_plan=PASS; pause_resume=PASS; history=PASS; real_model_calls=0", flush=True)
+            print("MODELTRACE PASS: completed=3/3; candidates=23; open_set_reject=PASS; pinned_account_key=PASS; frozen_plan=PASS; pause_resume=PASS; history=PASS; real_model_calls=0", flush=True)
         if dubias:
             if not any(c["method"] == "dubias" for c in catalogs):
                 print("DUBIAS ABSENT: methods=meow,modeltrace; real_model_calls=0", flush=True)
                 sys.exit(1)
             dub = next(c for c in catalogs if c["method"] == "dubias")
-            assert len(dub["models"]) == 83 and dub["family_count"] == 16
+            assert len(dub["models"]) == 90 and dub["family_count"] == 17
             status, result = api("api/runs/start", {"method": "dubias", "account_id": "smoke-account", "key_id": "smoke-key",
                                 "request_model": "gpt-6-astra", "claimed_model": "unified", "tier": "fixed"})
             assert status == 200, result
@@ -355,8 +375,8 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             assert result["run"]["report"]["verdict"] == "attributed"
             assert result["run"]["report"]["analysis"]["decision"] == "scored"
             assert result["run"]["report"]["analysis"]["probability_status"] == "reference_calibrated"
-            assert len(result["run"]["report"]["analysis"]["results"]) == 83
-            assert len(result["run"]["report"]["family_probabilities"]) == 16
+            assert len(result["run"]["report"]["analysis"]["results"]) == 90
+            assert len(result["run"]["report"]["family_probabilities"]) == 17
             assert len({a["job_id"] for a in result["run"]["attempts"]}) == 3
             assert host["executions"] == before + 3
             status, restored = api("api/runs/get", {"id": run_id})
@@ -365,7 +385,7 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
             status, history = api("api/runs")
             assert status == 200 and history["runs"][0]["method"] == "dubias"
             assert history["runs"][0]["report"] == result["run"]["report"]
-            print("DUBIAS PASS: completed=3/3; candidates=83; families=16; calibrated=PASS; pinned_account_key=PASS; frozen_plan=PASS; pause_resume=PASS; history=PASS; real_model_calls=0", flush=True)
+            print("DUBIAS PASS: completed=3/3; candidates=90; families=17; calibrated=PASS; pinned_account_key=PASS; frozen_plan=PASS; pause_resume=PASS; history=PASS; real_model_calls=0", flush=True)
         if updates:
             if "sources" not in boot:
                 print("UPDATES ABSENT: sources=0; model_methods=3; real_model_calls=0", flush=True)
@@ -397,7 +417,7 @@ with tempfile.TemporaryDirectory(prefix="model-health-smoke-") as directory:
         send({"type": "shutdown"})
         process.wait(timeout=15)
         assert process.returncode == 0, process.stderr.read().decode()
-        print("PACKAGE PASS: hashes=PASS; tmp_noexec=PASS; nonroot=PASS; empty_env=PASS; readonly_root=PASS; rpc_v7=PASS; engine=4.5.4; accounts=1; keys=1; error_http=400; real_model_calls=0")
+        print("PACKAGE PASS: hashes=PASS; tmp_noexec=PASS; nonroot=PASS; empty_env=PASS; readonly_root=PASS; rpc_v9=PASS; engine=4.5.4; accounts=1; keys=1; error_http=400; real_model_calls=0")
     finally:
         if process.poll() is None:
             subprocess.run(["docker", "rm", "-f", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)

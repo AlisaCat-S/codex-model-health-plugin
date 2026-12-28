@@ -14,7 +14,7 @@ const browser = await chromium.launch({headless:true, executablePath:process.env
 let clock
 try {
   const seedPage = await browser.newPage()
-  await seedPage.goto(`${base}?preview=1`)
+  await seedPage.goto(`${base}?preview=1&panel=manual`)
   await seedPage.getByRole('heading', {name:'任务列表', exact:true}).waitFor()
   const { boot, seed } = await seedPage.evaluate(async () => {
     const read = async(path, body) => JSON.parse(new TextDecoder().decode((await window.codexProxyPlugin.request({path:`api/${path}`,method:body?'POST':'GET',...(body?{body:JSON.stringify(body),contentType:'application/json'}:{})})).body))
@@ -64,7 +64,7 @@ try {
   })
   const pageErrors = page => page.on('pageerror', e=>errors.push(e.message))
   let page=await context.newPage(); pageErrors(page)
-  await page.goto(base)
+  await page.goto(`${base}?panel=manual`)
   async function select(label,option) {
     const trigger=page.getByRole('combobox',{name:label,exact:true});await trigger.click()
     const controls=await trigger.getAttribute('aria-controls')
@@ -86,7 +86,7 @@ try {
   await new Promise(r=>setTimeout(r,900))
   assert.ok(runs[0].attempts.length>closed,'closing the page must not stop the host')
   page=await context.newPage();pageErrors(page)
-  await page.goto(base)
+  await page.goto(`${base}?panel=manual`)
   await page.getByRole('button',{name:'查看 primary@example.com 的检测报告',exact:true}).click()
   assert.ok(Number(await page.locator('progress').getAttribute('value'))>=closed)
   offline=true

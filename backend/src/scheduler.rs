@@ -31,10 +31,13 @@ use std::{
 const SYNC_INTERVAL_MS: u64 = 60_000;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
+type ScheduledTaskFuture =
+    Pin<Box<dyn Future<Output = (usize, Result<(), PluginFault>)> + Send + 'static>>;
+
 /// Polls concurrent scheduled-check futures strictly inside the parent `reconcile` future
-/// so RPC v7's cooperative Suspend/Resume protocol is never violated by detached tasks.
+/// so RPC v9's cooperative Suspend/Resume protocol is never violated by detached tasks.
 pub struct ScheduledTaskSet {
-    tasks: Vec<Pin<Box<dyn Future<Output = (usize, Result<(), PluginFault>)> + Send + 'static>>>,
+    tasks: Vec<ScheduledTaskFuture>,
 }
 
 impl ScheduledTaskSet {
@@ -62,7 +65,7 @@ impl ScheduledTaskSet {
             while idx < self.tasks.len() {
                 match self.tasks[idx].as_mut().poll(cx) {
                     Poll::Ready(out) => {
-                        let _ = self.tasks.swap_remove(idx);
+                        drop(self.tasks.swap_remove(idx));
                         return Poll::Ready(Some(out));
                     }
                     Poll::Pending => idx += 1,
@@ -85,7 +88,7 @@ impl ScheduledTaskSet {
             while idx < self.tasks.len() {
                 match self.tasks[idx].as_mut().poll(cx) {
                     Poll::Ready(out) => {
-                        let _ = self.tasks.swap_remove(idx);
+                        drop(self.tasks.swap_remove(idx));
                         return Poll::Ready(Some(out));
                     }
                     Poll::Pending => idx += 1,

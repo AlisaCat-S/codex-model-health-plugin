@@ -11,8 +11,8 @@ from rpc_fixture import PROTOCOL_VERSION, CallSchedule, decode_frame, encode_fra
 
 class RpcFixtureTests(unittest.TestCase):
     def test_frames_match_sdk_checked_fixture_without_mutating_inputs(self):
-        fixtures = json.loads((Path(__file__).parent / "fixtures/rpc-v7.json").read_text(encoding="utf-8"))
-        self.assertEqual(PROTOCOL_VERSION, 7)
+        fixtures = json.loads((Path(__file__).parent / "fixtures/rpc-v9.json").read_text(encoding="utf-8"))
+        self.assertEqual(PROTOCOL_VERSION, 9)
         for fixture in fixtures:
             message = copy.deepcopy(fixture["message"])
             payload = fixture["payload"].encode()

@@ -6,13 +6,13 @@ use gateway_plugin_sdk::call::{
 use serde_json::{Value, json};
 
 #[tokio::test]
-async fn python_rpc_v7_frames_decode_and_reencode_with_the_pinned_sdk() {
+async fn python_rpc_v9_frames_decode_and_reencode_with_the_pinned_sdk() {
     use gateway_plugin_sdk::{
         Frame, Message,
         client::{read_frame, write_frame},
     };
     let fixtures: Value =
-        serde_json::from_str(include_str!("../../scripts/tests/fixtures/rpc-v7.json")).unwrap();
+        serde_json::from_str(include_str!("../../scripts/tests/fixtures/rpc-v9.json")).unwrap();
     for fixture in fixtures.as_array().unwrap() {
         let hex = fixture["frame_hex"].as_str().unwrap();
         let bytes: Vec<_> = (0..hex.len())
@@ -20,17 +20,93 @@ async fn python_rpc_v7_frames_decode_and_reencode_with_the_pinned_sdk() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
         let frame = read_frame(&mut bytes.as_slice()).await.unwrap();
-        let mut logical = serde_json::to_value(&frame.message).unwrap();
-        match &frame.message {
-            Message::Hello { handshake } => {
-                logical["handshake"]["configuration"] = handshake.configuration.clone()
-            }
-            Message::Call { params, .. } | Message::Callback { params, .. } => {
-                logical["params"] = params.clone()
-            }
-            Message::Result { result, .. } => logical["result"] = result.clone(),
-            _ => {}
-        }
+        let logical = match &frame.message {
+            Message::Hello { handshake } => json!({
+                "type": "hello",
+                "handshake": handshake,
+            }),
+            Message::Ready {
+                protocol_version,
+                incarnation,
+                call_budgets,
+            } => json!({
+                "type": "ready",
+                "protocol_version": protocol_version,
+                "incarnation": incarnation,
+                "call_budgets": call_budgets,
+            }),
+            Message::Call {
+                id,
+                method,
+                context,
+                params,
+            } => json!({
+                "type": "call",
+                "id": id,
+                "method": method,
+                "context": context,
+                "params": params,
+            }),
+            Message::Callback {
+                id,
+                parent_id,
+                method,
+                params,
+            } => json!({
+                "type": "callback",
+                "id": id,
+                "parent_id": parent_id,
+                "method": method,
+                "params": params,
+            }),
+            Message::Result { id, result } => json!({
+                "type": "result",
+                "id": id,
+                "result": result,
+            }),
+            Message::Suspend { id, epoch } => json!({
+                "type": "suspend",
+                "id": id,
+                "epoch": epoch,
+            }),
+            Message::Resume { id, epoch } => json!({
+                "type": "resume",
+                "id": id,
+                "epoch": epoch,
+            }),
+            Message::Resumed { id, epoch } => json!({
+                "type": "resumed",
+                "id": id,
+                "epoch": epoch,
+            }),
+            Message::CallbackConsumed { id, parent_id } => json!({
+                "type": "callback_consumed",
+                "id": id,
+                "parent_id": parent_id,
+            }),
+            Message::Cancel { id } => json!({
+                "type": "cancel",
+                "id": id,
+            }),
+            Message::Cancelled { id } => json!({
+                "type": "cancelled",
+                "id": id,
+            }),
+            Message::Error { id, error } => json!({
+                "type": "error",
+                "id": id,
+                "error": error,
+            }),
+            Message::End { id, error } => json!({
+                "type": "end",
+                "id": id,
+                "error": error,
+            }),
+            Message::Shutdown => json!({
+                "type": "shutdown",
+            }),
+            other => panic!("unexpected fixture message: {other:?}"),
+        };
         assert_eq!(logical, fixture["message"]);
         assert_eq!(
             frame.payload,

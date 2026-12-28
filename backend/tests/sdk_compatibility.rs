@@ -1,28 +1,29 @@
 //! SDK 升级同时核对线协议、能力版本和宿主范围，不能只凭能编译判断兼容。
-use gateway_plugin_sdk::call::model::{ExecutionEvent, facts::ResponseObservation};
+use gateway_plugin_sdk::call::{
+    host::{HttpRequest, HttpResponse, HttpStreamReadResult},
+    middleware::MiddlewareHeader,
+    model::{ExecutionEvent, facts::ResponseObservation},
+};
 use gateway_plugin_sdk::{Capability, Manifest, PROTOCOL_VERSION, ResolvedCallBudgets, Stage};
 use serde_json::{Value, json};
 
 #[test]
-fn management_contract_preserves_the_host_floor_and_accepts_the_upgrade_target() {
+fn management_contract_requires_v370_rpc_v9_and_does_not_mount_middleware() {
     let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
-    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 9);
     assert_eq!(manifest.plugin_id().unwrap(), "local.model-health");
     assert_eq!(manifest.contributes.len(), 2);
+    assert!(!manifest.contributes.contains_key(&Capability::Middleware));
     assert_eq!(manifest.contributes[&Capability::Maintenance].version, 1);
     let management = &manifest.contributes[&Capability::Management];
     assert_eq!(management.version, 2);
     assert_eq!(management.stages, [Stage::Management]);
     let range = &manifest.engines.codex_proxy_rs;
-    assert!(range.matches(&"3.37.2".parse().unwrap()));
-    assert!(range.matches(&"3.38.1".parse().unwrap()));
-    assert!(range.matches(&"3.39.1".parse().unwrap()));
-    assert!(range.matches(&"3.43.0".parse().unwrap()));
-    assert!(range.matches(&"3.44.0".parse().unwrap()));
-    assert!(range.matches(&"3.65.0".parse().unwrap()));
+    assert!(range.matches(&"3.70.0".parse().unwrap()));
+    assert!(range.matches(&"3.70.1".parse().unwrap()));
+    assert!(range.matches(&"3.99.0".parse().unwrap()));
     for version in [
-        "3.29.7", "3.30.2", "3.31.0", "3.31.1", "3.31.3", "3.32.0", "3.33.0", "3.36.0", "3.37.1",
-        "4.0.0",
+        "3.37.2", "3.44.0", "3.65.0", "3.68.1", "3.69.0", "3.69.9", "4.0.0",
     ] {
         assert!(!range.matches(&version.parse().unwrap()), "{version}");
     }
@@ -52,22 +53,22 @@ fn release_versions_and_host_notes_match_the_migration_target() {
         .split('-')
         .next()
         .unwrap();
-    assert_eq!(base, "0.6.1");
+    assert_eq!(base, "0.7.0");
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(frontend["version"], base);
     assert_eq!(
         frontend["dependencies"]["@codex-proxy/ui"],
-        "https://github.com/zyycn/codex-proxy-ui/releases/download/v0.15.0/codex-proxy-ui-0.15.0.tgz"
+        "https://github.com/zyycn/codex-proxy-ui/releases/download/v0.20.0/codex-proxy-ui-0.20.0.tgz"
     );
     let workflow = include_str!("../../.github/workflows/release.yml");
-    assert!(workflow.contains("对应宿主：[Codex Proxy RS v3.65.0]"));
+    assert!(workflow.contains("对应宿主：[Codex Proxy RS v3.70.0]"));
     assert!(workflow.contains(&format!("RPC **v{PROTOCOL_VERSION}**")));
     assert!(workflow.contains("${HOST_RANGE}"));
-    assert!(workflow.contains("docs/sdk-upgrade-2026-12-14.md"));
+    assert!(workflow.contains("docs/sdk-upgrade-2026-12-28.md"));
 }
 
 #[test]
-fn manifest_parser_enforces_v365_duplicate_key_and_case_insensitive_path_checks() {
+fn manifest_parser_enforces_duplicate_key_and_case_insensitive_path_checks() {
     let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
     assert!(manifest.validate_structure().is_ok());
     let duplicate_keys = br#"{"manifestVersion":2,"manifestVersion":2,"name":"model-health"}"#;
@@ -79,13 +80,76 @@ fn manifest_parser_enforces_v365_duplicate_key_and_case_insensitive_path_checks(
     assert!(Manifest::from_author_slice(&serde_json::to_vec(&folded_paths).unwrap()).is_err());
 }
 
+#[test]
+fn rpc_v9_http_headers_use_base64_and_reject_legacy_byte_arrays() {
+    let req = HttpRequest {
+        method: "GET".into(),
+        url: "https://api.github.com/repos/Ikaleio/dubias/commits?per_page=1".into(),
+        headers: vec![("Accept".into(), b"application/vnd.github+json".to_vec())],
+    };
+    let encoded = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        encoded["headers"],
+        json!([["Accept", "YXBwbGljYXRpb24vdm5kLmdpdGh1Yitqc29u"]])
+    );
+    let legacy = json!({
+        "method": "GET",
+        "url": "https://api.github.com/repos/Ikaleio/dubias/commits?per_page=1",
+        "headers": [["Accept", [97, 112, 112]]]
+    });
+    assert!(serde_json::from_value::<HttpRequest>(legacy).is_err());
+
+    let resp = HttpResponse {
+        status: 200,
+        http_version: "HTTP/1.1".into(),
+        headers: vec![("content-type".into(), b"application/json".to_vec())],
+        stream: Some("s1".into()),
+        trailers: vec![],
+    };
+    let encoded_resp = serde_json::to_value(&resp).unwrap();
+    assert_eq!(
+        encoded_resp["headers"],
+        json!([["content-type", "YXBwbGljYXRpb24vanNvbg=="]])
+    );
+    assert!(
+        serde_json::from_value::<HttpStreamReadResult>(json!({
+            "eof": true,
+            "trailers": [["x-check", "b2s="]]
+        }))
+        .is_ok()
+    );
+    assert!(
+        serde_json::from_value::<HttpStreamReadResult>(json!({
+            "eof": true,
+            "trailers": [["x-check", [111, 107]]]
+        }))
+        .is_err()
+    );
+
+    let mw = MiddlewareHeader {
+        name: "accept".into(),
+        value: b"application/json".to_vec(),
+    };
+    assert_eq!(
+        serde_json::to_value(&mw).unwrap(),
+        json!({"name": "accept", "value": "YXBwbGljYXRpb24vanNvbg=="})
+    );
+    assert!(
+        serde_json::from_value::<MiddlewareHeader>(json!({
+            "name": "accept",
+            "value": [97, 112, 112]
+        }))
+        .is_err()
+    );
+}
+
 #[tokio::test]
-async fn rpc_v5_and_v6_handshakes_are_rejected_instead_of_downgraded() {
+async fn legacy_rpc_v5_v6_v7_v8_handshakes_are_rejected_instead_of_downgraded() {
     use gateway_plugin_sdk::{
         Frame, Handshake, Message,
         client::{PluginSession, SessionConfig, SessionError, write_frame},
     };
-    for protocol_version in [5, 6] {
+    for protocol_version in [5, 6, 7, 8] {
         let (mut host, plugin) = tokio::io::duplex(4096);
         let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
         write_frame(

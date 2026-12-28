@@ -1,6 +1,6 @@
 [package]
 name = "codex-model-health-plugin"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.99.1"
 
@@ -8,7 +8,7 @@ rust-version = "1.99.1"
 bundled-engine = []
 
 [dependencies]
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "11fe2359ebc75bc03c1ff7227e5ef9c3146d6a29", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "optimization"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["float_roundtrip", "raw_value"] }

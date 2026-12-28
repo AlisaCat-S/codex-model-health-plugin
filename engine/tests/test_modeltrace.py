@@ -33,7 +33,8 @@ class ModelTraceTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((adapter.VENDOR / name).read_bytes()).hexdigest(), digest)
         catalogs = worker.handle({"op": "catalog"})["methods"]
         self.assertEqual([c["method"] for c in catalogs], ["meow", "modeltrace", "dubias"])
-        self.assertEqual(len(catalogs[1]["models"]), 22)
+        self.assertEqual(len(catalogs[1]["models"]), 23)
+        self.assertIn("gpt-6.3-astra", [m["id"] for m in catalogs[1]["models"]])
         self.assertEqual(catalogs[1]["family_count"], 2)
         self.assertIn("v6_portable.py", adapter.SOURCE["files"])
 
@@ -63,6 +64,11 @@ class ModelTraceTests(unittest.TestCase):
             if index == 2:
                 self.assertEqual(report["reasons"], ["outside_library_or_incompatible"])
                 self.assertGreater(report["analysis"]["unknown_probability"], 0.9)
+                checks = report["analysis"]["decision_checks"]
+                self.assertEqual(set(checks.keys()), {"tau_abs", "dom_rival", "dom_u"})
+                self.assertFalse(checks["tau_abs"])
+                self.assertFalse(checks["dom_u"])
+                self.assertIn("未达到", report["analysis"]["reject_reason_zh"])
             else:
                 self.assertEqual(report["reasons"], ["samples_incomplete"])
             known_sum = sum(r["probability"] for r in report["analysis"]["results"])
@@ -84,6 +90,10 @@ class ModelTraceTests(unittest.TestCase):
         self.assertEqual(report["reasons"], [])
         self.assertEqual(report["analysis"]["decision"], "accept")
         self.assertEqual(report["analysis"]["accepted_model"], "gpt-6-astra")
+        self.assertEqual(
+            report["analysis"]["decision_checks"],
+            {"tau_abs": True, "dom_rival": True, "dom_u": True},
+        )
         self.assertLess(report["analysis"]["unknown_probability"], 0.1)
         for bad_count in (307, 343):
             altered = copy.deepcopy(self.plan)

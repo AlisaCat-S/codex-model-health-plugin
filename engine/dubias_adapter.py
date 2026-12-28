@@ -1,16 +1,27 @@
 """Dubias (lmfpd) 离线适配，模型调用仍由宿主管理。"""
 from __future__ import annotations
 
+import collections.abc  # noqa: F401 - 确保 PyInstaller 静态收集 lmfpd 所需标准库。
+import concurrent.futures  # noqa: F401
+import concurrent.futures.thread  # noqa: F401 - Python 3.12 通过 __getattr__ 懒加载 ThreadPoolExecutor。
+import dataclasses  # noqa: F401
+import functools  # noqa: F401
 import hashlib
 import importlib
-import importlib.resources  # noqa: F401 - 确保 PyInstaller 打包 lmfpd 所需标准库。
+import importlib.resources  # noqa: F401
+import itertools  # noqa: F401
 import json
 import math  # noqa: F401
+import queue  # noqa: F401
 import re  # noqa: F401
 import secrets  # noqa: F401
 import struct  # noqa: F401
 import sys
+import threading  # noqa: F401
+import typing  # noqa: F401
 import uuid  # noqa: F401
+import weakref  # noqa: F401
+from concurrent.futures import ThreadPoolExecutor  # noqa: F401
 from pathlib import Path
 
 import numpy as np  # noqa: F401
@@ -24,10 +35,16 @@ VENDOR = ROOT / "vendor/dubias"
 if str(VENDOR) not in sys.path:
     sys.path.insert(0, str(VENDOR))
 
+# lmfpd 源码通过 Dockerfile --add-data 打入包内；启动时显式加载全部子模块提前暴露缺失依赖。
 _analysis = importlib.import_module("lmfpd._analysis")
 _challenge = importlib.import_module("lmfpd._challenge")
 _codec = importlib.import_module("lmfpd._codec")
+_context = importlib.import_module("lmfpd._context")  # noqa: F401
 _features = importlib.import_module("lmfpd._features")
+_ranker = importlib.import_module("lmfpd._ranker")  # noqa: F401
+_rerank = importlib.import_module("lmfpd._rerank")  # noqa: F401
+_sequence = importlib.import_module("lmfpd._sequence")  # noqa: F401
+_types = importlib.import_module("lmfpd._types")  # noqa: F401
 
 from gpt56_vnext.errors import AppError
 

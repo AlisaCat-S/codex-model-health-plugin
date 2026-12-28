@@ -12,7 +12,7 @@ mkdirSync(`${root}/review/screenshots`, { recursive: true })
 const browser = await chromium.launch({headless:true, executablePath:process.env.CHROME_BINARY})
 try {
   const seedPage = await browser.newPage()
-  await seedPage.goto(`${base}?preview=1`)
+  await seedPage.goto(`${base}?preview=1&panel=manual`)
   await seedPage.getByRole('heading', {name:'任务列表', exact:true}).waitFor()
   const { boot, seed, theme } = await seedPage.evaluate(async () => {
     const read = async(path, body) => JSON.parse(new TextDecoder().decode((await window.codexProxyPlugin.request({path:`api/${path}`,method:body?'POST':'GET',...(body?{body:JSON.stringify(body),contentType:'application/json'}:{})})).body))
@@ -59,7 +59,7 @@ try {
   },theme)
   const page=await context.newPage()
   page.on('pageerror',e=>errors.push(e.message))
-  await page.goto(base)
+  await page.goto(`${base}?panel=manual`)
   assert.ok(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--z-card-bg').trim()),'隔离测试页面必须携带宿主主题')
   await page.getByRole('button',{name:`查看 ${broken.account_id} 的检测报告`,exact:true}).click()
   await page.getByText(broken.data_error,{exact:true}).waitFor()
